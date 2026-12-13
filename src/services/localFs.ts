@@ -7,6 +7,13 @@ export interface LocalDirectoryScanResult {
   mobileFiles?: Map<string, File>;
 }
 
+export interface LocalScanProgressInfo {
+  filesFound: number;
+  totalExpected?: number;
+  bytesFound: number;
+  currentItem: string;
+}
+
 type DirectoryPickerWindow = Window & {
   showDirectoryPicker?: (options?: {
     id?: string;
@@ -72,6 +79,67 @@ export function scanMobileSelectedFiles(files: File[]): LocalDirectoryScanResult
   return { snapshots, fileHandles, mobileFiles };
 }
 
+/**
+ * Chunked async version of mobile file indexing that yields to the UI thread
+ * every 250 files so scanning huge DCIM libraries on Android never freezes the UI.
+ */
+export async function scanMobileSelectedFilesAsync(
+  files: File[],
+  signal?: AbortSignal,
+  onProgress?: (info: LocalScanProgressInfo) => void
+): Promise<LocalDirectoryScanResult> {
+  const snapshots: LocalFileSnapshot[] = [];
+  const fileHandles = new Map<string, FileSystemFileHandle>();
+  const mobileFiles = new Map<string, File>();
+  let bytesFound = 0;
+  let lastItem = '';
+  const totalExpected = files.length;
+
+  onProgress?.({
+    filesFound: 0,
+    totalExpected,
+    bytesFound: 0,
+    currentItem: files[0]?.name || 'Starting local scan...',
+  });
+
+  for (let i = 0; i < files.length; i++) {
+    if (signal?.aborted) throw new DOMException('Scan paused', 'AbortError');
+    const file = files[i];
+    const rawRel =
+      (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    const parts = rawRel.replace(/\\/g, '/').split('/').filter(Boolean);
+    const stripped = parts.length > 1 ? parts.slice(1).join('/') : parts[0] || file.name;
+    try {
+      const safeRel = sanitizeRelativePath(stripped);
+      if (!safeRel) continue;
+      snapshots.push({
+        relativePath: safeRel,
+        name: file.name,
+        size: file.size,
+        lastModified: file.lastModified,
+      });
+      mobileFiles.set(safeRel, file);
+      bytesFound += file.size;
+      lastItem = safeRel;
+    } catch {
+      continue;
+    }
+
+    if ((i + 1) % 250 === 0 || i === files.length - 1) {
+      onProgress?.({
+        filesFound: snapshots.length,
+        totalExpected,
+        bytesFound,
+        currentItem: lastItem,
+      });
+      // Yield back to the browser so live counters and Pause button stay responsive
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  return { snapshots, fileHandles, mobileFiles };
+}
+
 export function isFileSystemAccessSupported(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -103,10 +171,14 @@ export async function ensureDirectoryPermission(
 
 export async function scanLocalDirectory(
   dirHandle: FileSystemDirectoryHandle,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onProgress?: (info: LocalScanProgressInfo) => void
 ): Promise<LocalDirectoryScanResult> {
   const snapshots: LocalFileSnapshot[] = [];
   const fileHandles = new Map<string, FileSystemFileHandle>();
+  let bytesFound = 0;
+  let lastEmitAt = 0;
+  let lastItem = '';
 
   async function walk(currentDir: FileSystemDirectoryHandle, prefix: string): Promise<void> {
     if (signal?.aborted) throw new DOMException('Scan paused', 'AbortError');
@@ -114,8 +186,19 @@ export async function scanLocalDirectory(
       entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
     };
     for await (const [name, entry] of iterable.entries()) {
+      if (signal?.aborted) throw new DOMException('Scan paused', 'AbortError');
       const relPath = sanitizeRelativePath(prefix ? `${prefix}/${name}` : name);
       if (entry.kind === 'directory') {
+        lastItem = relPath;
+        const now = Date.now();
+        if (now - lastEmitAt > 120) {
+          lastEmitAt = now;
+          onProgress?.({
+            filesFound: snapshots.length,
+            bytesFound,
+            currentItem: `${relPath}/`,
+          });
+        }
         await walk(entry as FileSystemDirectoryHandle, relPath);
       } else {
         const fh = entry as FileSystemFileHandle;
@@ -127,11 +210,27 @@ export async function scanLocalDirectory(
           lastModified: file.lastModified,
         });
         fileHandles.set(relPath, fh);
+        bytesFound += file.size;
+        lastItem = relPath;
+        const now = Date.now();
+        if (snapshots.length % 25 === 0 || now - lastEmitAt > 120) {
+          lastEmitAt = now;
+          onProgress?.({
+            filesFound: snapshots.length,
+            bytesFound,
+            currentItem: relPath,
+          });
+        }
       }
     }
   }
 
   await walk(dirHandle, '');
+  onProgress?.({
+    filesFound: snapshots.length,
+    bytesFound,
+    currentItem: lastItem || 'Completed device scan',
+  });
   return { snapshots, fileHandles };
 }
 

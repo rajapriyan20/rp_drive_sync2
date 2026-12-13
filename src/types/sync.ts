@@ -138,6 +138,39 @@ export interface SyncStatusState {
   activeSessionId: string | null;
 }
 
+export type LiveSyncPhase =
+  | 'scanning_local'
+  | 'scanning_remote'
+  | 'verifying_checksums'
+  | 'comparing'
+  | 'transferring';
+
+export interface LiveSyncProgress {
+  phase: LiveSyncPhase;
+  pairName: string;
+  pairIndex: number;
+  totalPairs: number;
+  headline: string;
+  currentItem?: string;
+  startedAt: number;
+  localFilesScanned: number;
+  localFilesExpected?: number;
+  localBytesScanned: number;
+  remoteFilesScanned: number;
+  remoteFoldersScanned: number;
+  checksumsCompleted: number;
+  checksumsTotal: number;
+  actionsCompleted: number;
+  actionsTotal: number;
+  uploadedCount: number;
+  downloadedCount: number;
+  skippedCount: number;
+  currentFileName?: string;
+  currentFileBytes: number;
+  currentFileTotalBytes: number;
+  recentEvents: string[];
+}
+
 export interface PinRecord {
   kdf: 'PBKDF2-HMAC-SHA256';
   iterations: number;

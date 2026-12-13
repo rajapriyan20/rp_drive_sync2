@@ -128,25 +128,40 @@ export async function createDriveFolder(
 export async function listDriveFilesRecursive(
   accessToken: string,
   rootFolderId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onProgress?: (info: {
+    filesFound: number;
+    foldersScanned: number;
+    currentFolder: string;
+  }) => void
 ): Promise<{ files: RemoteFileSnapshot[]; folderIdMap: Map<string, string> }> {
   const files: RemoteFileSnapshot[] = [];
   const folderIdMap = new Map<string, string>();
   folderIdMap.set('', rootFolderId);
 
   const queue: Array<{ id: string; prefix: string }> = [{ id: rootFolderId, prefix: '' }];
+  let foldersScanned = 0;
 
   while (queue.length > 0) {
     if (signal?.aborted) throw new DOMException('Sync paused', 'AbortError');
     const current = queue.shift()!;
+    foldersScanned++;
+    const displayFolder = current.prefix || '/';
+    onProgress?.({
+      filesFound: files.length,
+      foldersScanned,
+      currentFolder: displayFolder,
+    });
+
     let pageToken: string | undefined;
 
     do {
+      if (signal?.aborted) throw new DOMException('Sync paused', 'AbortError');
       const q = encodeURIComponent(`'${current.id}' in parents and trashed = false`);
       const params = new URLSearchParams({
         q: `'${current.id}' in parents and trashed = false`,
         fields: 'nextPageToken,files(id,name,mimeType,size,modifiedTime,md5Checksum,trashed)',
-        pageSize: '200',
+        pageSize: '1000',
       });
       if (pageToken) params.set('pageToken', pageToken);
 
@@ -186,6 +201,11 @@ export async function listDriveFilesRecursive(
           });
         }
       }
+      onProgress?.({
+        filesFound: files.length,
+        foldersScanned,
+        currentFolder: displayFolder,
+      });
       pageToken = data.nextPageToken;
     } while (pageToken);
   }

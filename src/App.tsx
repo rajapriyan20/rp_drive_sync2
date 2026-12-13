@@ -13,6 +13,7 @@ import {
   DEFAULT_APP_SETTINGS,
   FolderFilters,
   FolderPair,
+  LiveSyncProgress,
   ManifestEntry,
   SyncLogEntry,
   SyncStatusState,
@@ -54,6 +55,7 @@ import {
 import {
   buildSyncPlans,
   executeSyncPlans,
+  LiveProgressPatch,
   PairExecutionContext,
   planHasDestructiveMutations,
 } from './services/syncOrchestrator';
@@ -65,6 +67,7 @@ import { FolderPairModal } from './components/FolderPairModal';
 import { FolderFiltersModal } from './components/FolderFiltersModal';
 import { ConfirmActionModal, ConfirmModalConfig } from './components/ConfirmActionModal';
 import { PinLockScreen } from './components/PinLockScreen';
+import { LiveSyncCompactBanner } from './components/LiveSyncPanel';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 
 type PrimaryTab = 'status' | 'history' | 'folders';
@@ -105,6 +108,7 @@ export default function App() {
   const [isLocked, setIsLocked] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [liveProgress, setLiveProgress] = useState<LiveSyncProgress | null>(null);
   const [bannerMessage, setBannerMessage] = useState<{
     tone: 'info' | 'error' | 'success';
     text: string;
@@ -426,6 +430,47 @@ export default function App() {
     [showToast]
   );
 
+  const applyLivePatch = useCallback((patch: LiveProgressPatch) => {
+    const { logEvent, ...fields } = patch;
+    setLiveProgress((prev) => {
+      const base: LiveSyncProgress = prev || {
+        phase: 'scanning_local',
+        pairName: fields.pairName || 'Folder sync',
+        pairIndex: 1,
+        totalPairs: 1,
+        headline: 'Starting sync...',
+        startedAt: Date.now(),
+        localFilesScanned: 0,
+        localBytesScanned: 0,
+        remoteFilesScanned: 0,
+        remoteFoldersScanned: 0,
+        checksumsCompleted: 0,
+        checksumsTotal: 0,
+        actionsCompleted: 0,
+        actionsTotal: 0,
+        uploadedCount: 0,
+        downloadedCount: 0,
+        skippedCount: 0,
+        currentFileBytes: 0,
+        currentFileTotalBytes: 0,
+        recentEvents: [],
+      };
+      const timeTag = new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+      const nextEvents = logEvent
+        ? [`[${timeTag}] ${logEvent}`, ...base.recentEvents].slice(0, 5)
+        : base.recentEvents;
+      return {
+        ...base,
+        ...fields,
+        recentEvents: nextEvents,
+      };
+    });
+  }, []);
+
   // Execute approved on-device sync plans
   const runApprovedSync = useCallback(
     async (contexts: PairExecutionContext[], planningErrors: SyncLogEntry[]) => {
@@ -484,6 +529,10 @@ export default function App() {
             },
             onStatusMessage: (msg) => {
               setStatus((prev) => ({ ...prev, statusMessage: msg }));
+            },
+            onLiveProgress: applyLivePatch,
+            onSummaryUpdate: (partialSummary) => {
+              setStatus((prev) => ({ ...prev, recentChanges: partialSummary }));
             },
           },
         });
@@ -564,9 +613,10 @@ export default function App() {
         void saveStatus(nextStatus);
       } finally {
         abortControllerRef.current = null;
+        setLiveProgress(null);
       }
     },
-    [checkpoints, settings, status]
+    [applyLivePatch, checkpoints, settings, status]
   );
 
   // Trigger sync for all enabled pairs or one specific pair
@@ -590,10 +640,37 @@ export default function App() {
         return;
       }
 
+      const scanController = new AbortController();
+      abortControllerRef.current = scanController;
+
+      setLiveProgress({
+        phase: 'scanning_local',
+        pairName: pairsToSync[0].name,
+        pairIndex: 1,
+        totalPairs: pairsToSync.length,
+        headline: `Scanning device folder "${pairsToSync[0].name}"`,
+        currentItem: pairsToSync[0].localPath,
+        startedAt: Date.now(),
+        localFilesScanned: 0,
+        localBytesScanned: 0,
+        remoteFilesScanned: 0,
+        remoteFoldersScanned: 0,
+        checksumsCompleted: 0,
+        checksumsTotal: 0,
+        actionsCompleted: 0,
+        actionsTotal: 0,
+        uploadedCount: 0,
+        downloadedCount: 0,
+        skippedCount: 0,
+        currentFileBytes: 0,
+        currentFileTotalBytes: 0,
+        recentEvents: [],
+      });
+
       setStatus((prev) => ({
         ...prev,
         engineState: 'syncing',
-        statusMessage: 'Checking already-synced files...',
+        statusMessage: `Scanning "${pairsToSync[0].name}"...`,
       }));
 
       try {
@@ -602,7 +679,9 @@ export default function App() {
           accounts,
           manifest,
           settings,
+          signal: scanController.signal,
           onProgress: (msg) => setStatus((prev) => ({ ...prev, statusMessage: msg })),
+          onLiveProgress: applyLivePatch,
         });
 
         if (contexts.length === 0 && errors.length > 0) {
@@ -617,6 +696,8 @@ export default function App() {
             engineState: 'error',
             statusMessage: 'Action needed',
           }));
+          setLiveProgress(null);
+          abortControllerRef.current = null;
           showToast('error', errors[0].subtitle || 'Could not start sync.');
           return;
         }
@@ -643,6 +724,8 @@ export default function App() {
             }
           }
 
+          setLiveProgress(null);
+          abortControllerRef.current = null;
           setStatus((prev) => ({ ...prev, engineState: 'ready', statusMessage: 'Ready' }));
 
           setConfirmModal({
@@ -664,15 +747,25 @@ export default function App() {
 
         await runApprovedSync(contexts, errors);
       } catch (err) {
+        const isPaused = (err as Error)?.name === 'AbortError';
+        setLiveProgress(null);
+        abortControllerRef.current = null;
         setStatus((prev) => ({
           ...prev,
-          engineState: 'error',
-          statusMessage: 'Error',
+          engineState: isPaused ? 'paused' : 'error',
+          statusMessage: isPaused ? 'Paused' : 'Error',
         }));
-        showToast('error', err instanceof Error ? err.message : 'Unable to start sync.');
+        showToast(
+          isPaused ? 'info' : 'error',
+          isPaused
+            ? 'Scan paused.'
+            : err instanceof Error
+              ? err.message
+              : 'Unable to start sync.'
+        );
       }
     },
-    [accounts, manifest, pairs, runApprovedSync, settings, showToast, status.engineState]
+    [accounts, applyLivePatch, manifest, pairs, runApprovedSync, settings, showToast, status.engineState]
   );
 
   const handlePauseSync = useCallback(() => {
@@ -1159,6 +1252,17 @@ export default function App() {
 
       {/* Main Content Container */}
       <main className="mx-auto max-w-5xl px-4 py-6 pb-24 sm:px-6">
+        {liveProgress && (showSettings || activeTab !== 'status') && (
+          <LiveSyncCompactBanner
+            progress={liveProgress}
+            onViewStatus={() => {
+              setShowSettings(false);
+              setActiveTab('status');
+            }}
+            onPause={handlePauseSync}
+          />
+        )}
+
         {bannerMessage && (
           <div
             role="status"
@@ -1211,6 +1315,7 @@ export default function App() {
         ) : activeTab === 'status' ? (
           <StatusView
             status={status}
+            liveProgress={liveProgress}
             settings={settings}
             accounts={accounts}
             checkpoints={checkpoints}

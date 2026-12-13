@@ -1,10 +1,11 @@
-import { alignChunkSizeBytes } from '../engine/chunking';
+import { alignChunkSizeBytes, formatBytes } from '../engine/chunking';
 import { computeBlobMD5 } from '../engine/md5';
 import { buildConflictCopyPath, reconcileFolderPair } from '../engine/reconciler';
 import {
   AppSettings,
   CloudAccount,
   FolderPair,
+  LiveSyncProgress,
   ManifestEntry,
   PendingMutationPlan,
   RecentChangesSummary,
@@ -33,7 +34,7 @@ import {
   getMobileFolderFiles,
   openLocalFileWritable,
   scanLocalDirectory,
-  scanMobileSelectedFiles,
+  scanMobileSelectedFilesAsync,
   triggerBrowserDownload,
 } from './localFs';
 
@@ -47,11 +48,17 @@ export interface PairExecutionContext {
   plan: PendingMutationPlan;
 }
 
+export type LiveProgressPatch = Partial<LiveSyncProgress> & {
+  logEvent?: string;
+};
+
 export interface SyncRunCallbacks {
   onLog: (entry: SyncLogEntry) => void;
   onCheckpointUpdate: (checkpoint: TransferCheckpoint) => void;
   onCheckpointRemoved: (transferId: string) => void;
   onStatusMessage: (message: string) => void;
+  onLiveProgress?: (patch: LiveProgressPatch) => void;
+  onSummaryUpdate?: (summary: RecentChangesSummary) => void;
 }
 
 function makeId(prefix: string): string {
@@ -69,15 +76,33 @@ export async function buildSyncPlans(opts: {
   settings: AppSettings;
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
+  onLiveProgress?: (patch: LiveProgressPatch) => void;
 }): Promise<{ contexts: PairExecutionContext[]; errors: SyncLogEntry[] }> {
-  const { pairs, accounts, manifest, settings, signal, onProgress } = opts;
+  const { pairs, accounts, manifest, settings, signal, onProgress, onLiveProgress } = opts;
   const contexts: PairExecutionContext[] = [];
   const errors: SyncLogEntry[] = [];
   const accountMap = new Map(accounts.map((a) => [a.id, a]));
 
-  for (const pair of pairs) {
+  for (let pairIdx = 0; pairIdx < pairs.length; pairIdx++) {
+    const pair = pairs[pairIdx];
     if (signal?.aborted) throw new DOMException('Sync paused', 'AbortError');
     onProgress?.(`Scanning "${pair.name}"...`);
+    onLiveProgress?.({
+      phase: 'scanning_local',
+      pairName: pair.name,
+      pairIndex: pairIdx + 1,
+      totalPairs: pairs.length,
+      headline: `Scanning device folder "${pair.name}"`,
+      currentItem: pair.localPath,
+      localFilesScanned: 0,
+      localFilesExpected: undefined,
+      localBytesScanned: 0,
+      remoteFilesScanned: 0,
+      remoteFoldersScanned: 0,
+      checksumsCompleted: 0,
+      checksumsTotal: 0,
+      logEvent: `Starting scan for "${pair.name}"`,
+    });
 
     const account = accountMap.get(pair.accountId);
     if (!account) {
@@ -145,15 +170,80 @@ export async function buildSyncPlans(opts: {
         if (!permOk) {
           throw new Error(`Permission denied for local folder "${pair.localPath}"`);
         }
-        localScan = await scanLocalDirectory(dirHandle, signal);
+        localScan = await scanLocalDirectory(dirHandle, signal, (info) => {
+          onProgress?.(
+            `Scanning device "${pair.name}" (${info.filesFound.toLocaleString()} files)...`
+          );
+          onLiveProgress?.({
+            phase: 'scanning_local',
+            headline: `Scanning device folder "${pair.name}"`,
+            localFilesScanned: info.filesFound,
+            localFilesExpected: info.totalExpected,
+            localBytesScanned: info.bytesFound,
+            currentItem: info.currentItem,
+          });
+        });
       } else {
-        localScan = scanMobileSelectedFiles(mobileSelection!.files);
+        localScan = await scanMobileSelectedFilesAsync(
+          mobileSelection!.files,
+          signal,
+          (info) => {
+            onProgress?.(
+              `Indexing phone files (${info.filesFound.toLocaleString()}/${(info.totalExpected || info.filesFound).toLocaleString()})...`
+            );
+            onLiveProgress?.({
+              phase: 'scanning_local',
+              headline: `Indexing device folder "${pair.name}"`,
+              localFilesScanned: info.filesFound,
+              localFilesExpected: info.totalExpected,
+              localBytesScanned: info.bytesFound,
+              currentItem: info.currentItem,
+            });
+          }
+        );
       }
 
+      const localTotalBytes = localScan.snapshots.reduce((acc, f) => acc + f.size, 0);
+      onLiveProgress?.({
+        phase: 'scanning_remote',
+        headline: `Scanning Google Drive "${pair.remotePath}"`,
+        localFilesScanned: localScan.snapshots.length,
+        localFilesExpected: localScan.snapshots.length,
+        localBytesScanned: localTotalBytes,
+        remoteFilesScanned: 0,
+        remoteFoldersScanned: 0,
+        currentItem: pair.remotePath || '/',
+        logEvent: `Indexed ${localScan.snapshots.length.toLocaleString()} local files (${formatBytes(localTotalBytes)})`,
+      });
+      onProgress?.(`Scanning Google Drive "${pair.remotePath}"...`);
+
+      let lastRemoteLogCount = 0;
       const remoteScan = await listDriveFilesRecursive(
         accessToken,
         pair.remoteFolderId || 'root',
-        signal
+        signal,
+        (info) => {
+          onProgress?.(
+            `Scanning Google Drive (${info.filesFound.toLocaleString()} files in ${info.foldersScanned} folders)...`
+          );
+          const shouldLogMilestone = info.filesFound - lastRemoteLogCount >= 1000;
+          if (shouldLogMilestone) {
+            lastRemoteLogCount = info.filesFound;
+          }
+          onLiveProgress?.({
+            phase: 'scanning_remote',
+            headline: `Scanning Google Drive "${pair.remotePath}"`,
+            remoteFilesScanned: info.filesFound,
+            remoteFoldersScanned: info.foldersScanned,
+            currentItem:
+              info.currentFolder === '/'
+                ? pair.remotePath || '/'
+                : `${pair.remotePath.replace(/\/+$/, '')}/${info.currentFolder}`,
+            logEvent: shouldLogMilestone
+              ? `Listed ${info.filesFound.toLocaleString()} Google Drive files (${info.foldersScanned} folders)`
+              : undefined,
+          });
+        }
       );
 
       // Sanitize remote paths before reconciliation
@@ -167,14 +257,33 @@ export async function buildSyncPlans(opts: {
         })
         .filter((f): f is NonNullable<typeof f> => Boolean(f));
 
+      onLiveProgress?.({
+        remoteFilesScanned: safeRemoteFiles.length,
+        logEvent: `Listed ${safeRemoteFiles.length.toLocaleString()} Google Drive files across ${remoteScan.folderIdMap.size.toLocaleString()} folder(s)`,
+      });
+
       // Compute streaming MD5 on-device ONLY for files matching existing Drive path & size
       const shouldVerifyMd5 =
         pair.filters.verifyMd5ForExistingMatches || settings.verifyMd5Default;
       if (shouldVerifyMd5 && pair.filters.skipAlreadySyncedByOtherApps) {
         const remoteByPath = new Map(safeRemoteFiles.map((f) => [f.relativePath, f]));
-        for (const lf of localScan.snapshots) {
+        const candidates = localScan.snapshots.filter((lf) => {
           const rf = remoteByPath.get(lf.relativePath);
-          if (rf && rf.size === lf.size && rf.md5Checksum) {
+          return Boolean(rf && rf.size === lf.size && rf.md5Checksum);
+        });
+
+        if (candidates.length > 0) {
+          onLiveProgress?.({
+            phase: 'verifying_checksums',
+            headline: `Verifying MD5 checksums on-device (${pair.name})`,
+            checksumsCompleted: 0,
+            checksumsTotal: candidates.length,
+            logEvent: `Verifying MD5 checksums for ${candidates.length.toLocaleString()} matching file(s)`,
+          });
+
+          for (let i = 0; i < candidates.length; i++) {
+            if (signal?.aborted) throw new DOMException('Sync paused', 'AbortError');
+            const lf = candidates[i];
             let blob: Blob | undefined;
             const fh = localScan.fileHandles.get(lf.relativePath);
             if (fh) {
@@ -183,12 +292,31 @@ export async function buildSyncPlans(opts: {
               blob = localScan.mobileFiles.get(lf.relativePath);
             }
             if (blob) {
-              onProgress?.(`Verifying MD5 checksum on-device for ${lf.name}...`);
+              onProgress?.(
+                `Verifying MD5 (${i + 1}/${candidates.length}): ${lf.name}...`
+              );
+              onLiveProgress?.({
+                phase: 'verifying_checksums',
+                checksumsCompleted: i,
+                checksumsTotal: candidates.length,
+                currentItem: `${lf.relativePath} (${formatBytes(lf.size)})`,
+              });
               lf.md5Checksum = await computeBlobMD5(blob);
             }
+            onLiveProgress?.({
+              checksumsCompleted: i + 1,
+              checksumsTotal: candidates.length,
+            });
           }
         }
       }
+
+      onProgress?.(`Comparing local & cloud files for "${pair.name}"...`);
+      onLiveProgress?.({
+        phase: 'comparing',
+        headline: `Comparing "${pair.name}" changes`,
+        currentItem: `Reconciling ${localScan.snapshots.length.toLocaleString()} local vs ${safeRemoteFiles.length.toLocaleString()} cloud files...`,
+      });
 
       const plan = reconcileFolderPair({
         pair,
@@ -196,6 +324,11 @@ export async function buildSyncPlans(opts: {
         remoteFiles: safeRemoteFiles,
         manifestEntries: manifest,
         conflictPolicy: settings.conflictPolicy,
+      });
+
+      onLiveProgress?.({
+        actionsTotal: plan.actions.length,
+        logEvent: `Plan ready: ${plan.uploadsCount + plan.overwritesCount} upload, ${plan.downloadsCount} download, ${plan.alreadySyncedCount} already synced`,
       });
 
       contexts.push({
@@ -208,6 +341,9 @@ export async function buildSyncPlans(opts: {
         plan,
       });
     } catch (err) {
+      if ((err as Error)?.name === 'AbortError') {
+        throw err;
+      }
       errors.push({
         id: makeId('err'),
         sessionId: 'planning',
@@ -266,9 +402,27 @@ export async function executeSyncPlans(opts: {
     checkpointByKey.set(`${ckpt.pairId}::${ckpt.relativePath}`, ckpt);
   }
 
-  for (const ctx of contexts) {
+  const totalActions = contexts.reduce((acc, c) => acc + c.plan.actions.length, 0);
+  let actionsCompleted = 0;
+
+  callbacks.onLiveProgress?.({
+    phase: 'transferring',
+    headline: totalActions > 0 ? 'Syncing remaining changes' : 'Everything is already up to date',
+    actionsCompleted: 0,
+    actionsTotal: totalActions,
+    uploadedCount: 0,
+    downloadedCount: 0,
+    skippedCount: 0,
+    currentFileName: undefined,
+    currentFileBytes: 0,
+    currentFileTotalBytes: 0,
+  });
+
+  for (let ctxIdx = 0; ctxIdx < contexts.length; ctxIdx++) {
+    const ctx = contexts[ctxIdx];
     const { pair, accessToken, dirHandle, fileHandles, mobileFiles, folderIdMap, plan } = ctx;
     const newManifestBatch: ManifestEntry[] = [];
+    let fastBatchCounter = 0;
 
     for (const action of plan.actions) {
       if (signal.aborted) {
@@ -279,6 +433,8 @@ export async function executeSyncPlans(opts: {
 
       if (action.type === 'adopt_existing' && action.localFile && action.remoteFile) {
         summary.alreadySyncedSkipped++;
+        actionsCompleted++;
+        fastBatchCounter++;
         newManifestBatch.push({
           key: `${pair.id}::${action.relativePath}`,
           pairId: pair.id,
@@ -305,10 +461,27 @@ export async function executeSyncPlans(opts: {
           timestamp: new Date().toISOString(),
           severity: 'warning',
         });
+        if (fastBatchCounter % 50 === 0 || actionsCompleted === totalActions) {
+          callbacks.onSummaryUpdate?.({ ...summary });
+          callbacks.onLiveProgress?.({
+            phase: 'transferring',
+            pairName: pair.name,
+            pairIndex: ctxIdx + 1,
+            totalPairs: contexts.length,
+            headline: `Skipping already-synced files in "${pair.name}"`,
+            currentItem: action.relativePath,
+            actionsCompleted,
+            actionsTotal: totalActions,
+            skippedCount: summary.alreadySyncedSkipped,
+          });
+          await new Promise((r) => setTimeout(r, 0));
+        }
         continue;
       }
 
       if (action.type === 'skip_filtered' || action.type === 'skip_conflict') {
+        actionsCompleted++;
+        fastBatchCounter++;
         callbacks.onLog({
           id: makeId('log'),
           sessionId,
@@ -322,6 +495,14 @@ export async function executeSyncPlans(opts: {
           timestamp: new Date().toISOString(),
           severity: 'warning',
         });
+        if (fastBatchCounter % 50 === 0 || actionsCompleted === totalActions) {
+          callbacks.onLiveProgress?.({
+            actionsCompleted,
+            actionsTotal: totalActions,
+            currentItem: action.relativePath,
+          });
+          await new Promise((r) => setTimeout(r, 0));
+        }
         continue;
       }
 
@@ -353,6 +534,22 @@ export async function executeSyncPlans(opts: {
         const transferId = existingCkpt?.transferId || makeId('xfer');
 
         callbacks.onStatusMessage(`Uploading ${targetFileName}...`);
+        callbacks.onLiveProgress?.({
+          phase: 'transferring',
+          pairName: pair.name,
+          pairIndex: ctxIdx + 1,
+          totalPairs: contexts.length,
+          headline: `Uploading to "${pair.name}"`,
+          currentItem: action.relativePath,
+          currentFileName: targetFileName,
+          currentFileBytes: existingCkpt?.bytesTransferred || 0,
+          currentFileTotalBytes: fileBlob.size,
+          actionsCompleted,
+          actionsTotal: totalActions,
+          uploadedCount: summary.uploaded,
+          downloadedCount: summary.downloaded,
+          skippedCount: summary.alreadySyncedSkipped,
+        });
 
         const parentSubPath = targetRelativePath.includes('/')
           ? targetRelativePath.slice(0, targetRelativePath.lastIndexOf('/'))
@@ -405,12 +602,27 @@ export async function executeSyncPlans(opts: {
               checkpoint.updatedAt = new Date().toISOString();
               await saveCheckpoint(checkpoint);
               callbacks.onCheckpointUpdate({ ...checkpoint });
+              callbacks.onLiveProgress?.({
+                currentFileName: targetFileName,
+                currentFileBytes: bytesUploaded,
+                currentFileTotalBytes: totalBytes,
+              });
             },
           });
 
           await deleteCheckpoint(transferId);
           callbacks.onCheckpointRemoved(transferId);
           summary.uploaded++;
+          actionsCompleted++;
+          callbacks.onSummaryUpdate?.({ ...summary });
+          callbacks.onLiveProgress?.({
+            actionsCompleted,
+            actionsTotal: totalActions,
+            uploadedCount: summary.uploaded,
+            currentFileBytes: fileBlob.size,
+            currentFileTotalBytes: fileBlob.size,
+            logEvent: `Uploaded ${targetFileName} (${formatBytes(fileBlob.size)})`,
+          });
 
           newManifestBatch.push({
             key: `${pair.id}::${targetRelativePath}`,
@@ -478,6 +690,19 @@ export async function executeSyncPlans(opts: {
         if (!remoteFile) continue;
 
         callbacks.onStatusMessage(`Downloading ${remoteFile.name}...`);
+        callbacks.onLiveProgress?.({
+          phase: 'transferring',
+          pairName: pair.name,
+          pairIndex: ctxIdx + 1,
+          totalPairs: contexts.length,
+          headline: `Downloading from "${pair.name}"`,
+          currentItem: action.relativePath,
+          currentFileName: remoteFile.name,
+          currentFileBytes: 0,
+          currentFileTotalBytes: remoteFile.size,
+          actionsCompleted,
+          actionsTotal: totalActions,
+        });
         const transferId = makeId('dl');
 
         const checkpoint: TransferCheckpoint = {
@@ -518,6 +743,11 @@ export async function executeSyncPlans(opts: {
                   checkpoint.updatedAt = new Date().toISOString();
                   await saveCheckpoint(checkpoint);
                   callbacks.onCheckpointUpdate({ ...checkpoint });
+                  callbacks.onLiveProgress?.({
+                    currentFileName: remoteFile.name,
+                    currentFileBytes: nextOffset,
+                    currentFileTotalBytes: remoteFile.size,
+                  });
                 },
               });
             } finally {
@@ -543,6 +773,11 @@ export async function executeSyncPlans(opts: {
                 checkpoint.updatedAt = new Date().toISOString();
                 await saveCheckpoint(checkpoint);
                 callbacks.onCheckpointUpdate({ ...checkpoint });
+                callbacks.onLiveProgress?.({
+                  currentFileName: remoteFile.name,
+                  currentFileBytes: nextOffset,
+                  currentFileTotalBytes: remoteFile.size,
+                });
               },
             });
             triggerBrowserDownload(new Blob(parts, { type: remoteFile.mimeType }), remoteFile.name);
@@ -551,6 +786,16 @@ export async function executeSyncPlans(opts: {
           await deleteCheckpoint(transferId);
           callbacks.onCheckpointRemoved(transferId);
           summary.downloaded++;
+          actionsCompleted++;
+          callbacks.onSummaryUpdate?.({ ...summary });
+          callbacks.onLiveProgress?.({
+            actionsCompleted,
+            actionsTotal: totalActions,
+            downloadedCount: summary.downloaded,
+            currentFileBytes: remoteFile.size,
+            currentFileTotalBytes: remoteFile.size,
+            logEvent: `Downloaded ${remoteFile.name} (${formatBytes(remoteFile.size)})`,
+          });
 
           newManifestBatch.push({
             key: `${pair.id}::${action.relativePath}`,
@@ -613,6 +858,14 @@ export async function executeSyncPlans(opts: {
         await deleteDriveFile(accessToken, action.remoteFile.id, pair.filters.deleteToTrash);
         await deleteManifestKey(`${pair.id}::${action.relativePath}`);
         summary.deletedRemote++;
+        actionsCompleted++;
+        callbacks.onSummaryUpdate?.({ ...summary });
+        callbacks.onLiveProgress?.({
+          actionsCompleted,
+          actionsTotal: totalActions,
+          currentItem: action.relativePath,
+          logEvent: `Removed in Drive: ${action.remoteFile.name}`,
+        });
         callbacks.onLog({
           id: makeId('log'),
           sessionId,
@@ -634,6 +887,14 @@ export async function executeSyncPlans(opts: {
         await deleteLocalFile(dirHandle, action.relativePath);
         await deleteManifestKey(`${pair.id}::${action.relativePath}`);
         summary.deletedLocal++;
+        actionsCompleted++;
+        callbacks.onSummaryUpdate?.({ ...summary });
+        callbacks.onLiveProgress?.({
+          actionsCompleted,
+          actionsTotal: totalActions,
+          currentItem: action.relativePath,
+          logEvent: `Removed on device: ${action.localFile.name}`,
+        });
         callbacks.onLog({
           id: makeId('log'),
           sessionId,

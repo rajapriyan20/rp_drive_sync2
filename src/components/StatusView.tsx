@@ -18,15 +18,18 @@ import {
 import {
   AppSettings,
   CloudAccount,
+  LiveSyncProgress,
   SyncStatusState,
   TransferCheckpoint,
 } from '../types/sync';
 import { isStandalonePWA } from '../services/auth';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { LiveSyncPanel } from './LiveSyncPanel';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface StatusViewProps {
   status: SyncStatusState;
+  liveProgress: LiveSyncProgress | null;
   settings: AppSettings;
   accounts: CloudAccount[];
   checkpoints: TransferCheckpoint[];
@@ -45,6 +48,7 @@ interface StatusViewProps {
 
 export const StatusView: React.FC<StatusViewProps> = ({
   status,
+  liveProgress,
   settings,
   accounts,
   checkpoints,
@@ -85,6 +89,10 @@ export const StatusView: React.FC<StatusViewProps> = ({
 
   return (
     <div className="space-y-5">
+      {liveProgress && (
+        <LiveSyncPanel progress={liveProgress} onPause={onPauseSync} />
+      )}
+
       {/* Top 2-column balanced grid on desktop, single vertical stack on phone */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Card 1: Sync Status */}
