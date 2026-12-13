@@ -73,6 +73,12 @@ export const StatusView: React.FC<StatusViewProps> = ({
   const standalonePwa = isStandalonePWA();
   const hasAnyGoogleAccount = accounts.some((a) => a.provider === 'google_drive');
   const savedQueueSummary = savedQueue ? summarizeSavedQueue(savedQueue) : null;
+  const visibleCheckpoints = checkpoints.filter(
+    (c) =>
+      c.totalBytes > 0 &&
+      c.bytesTransferred < c.totalBytes &&
+      (c.bytesTransferred > 0 || c.status === 'interrupted')
+  );
   const hasResumableSync =
     !liveProgress &&
     (status.engineState === 'paused' ||
@@ -265,8 +271,8 @@ export const StatusView: React.FC<StatusViewProps> = ({
         </section>
       </div>
 
-      {/* Resumable Chunked Transfer Checkpoints (only shown when real active/paused transfers exist) */}
-      {checkpoints.length > 0 && (
+      {/* Resumable Chunked Transfer Checkpoints (only shown when genuinely partial/interrupted transfers exist) */}
+      {visibleCheckpoints.length > 0 && (
         <section
           aria-labelledby="resumable-transfers-heading"
           className="rounded-2xl border border-[#DCE5D5] bg-[#EFF3EA] p-6 dark:border-[#27322C] dark:bg-[#19201C]"
@@ -289,7 +295,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
           </div>
 
           <ul className="mt-4 divide-y divide-[#DCE5D5] dark:divide-[#27322C]">
-            {checkpoints.map((ckpt) => {
+            {visibleCheckpoints.map((ckpt) => {
               const pct =
                 ckpt.totalBytes > 0
                   ? Math.min(100, Math.round((ckpt.bytesTransferred / ckpt.totalBytes) * 100))

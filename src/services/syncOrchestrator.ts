@@ -945,8 +945,11 @@ export async function executeSyncPlans(opts: {
               inFlightFolders
             );
 
-            await saveCheckpoint(checkpoint);
-            callbacks.onCheckpointUpdate({ ...checkpoint });
+            const isMultiChunkUpload = fileBlob.size > chunkSizeBytes;
+            if (isMultiChunkUpload || existingCkpt) {
+              await saveCheckpoint(checkpoint);
+              callbacks.onCheckpointUpdate({ ...checkpoint });
+            }
 
             const uploaded = await resumableUploadFile({
               accessToken,
@@ -962,9 +965,11 @@ export async function executeSyncPlans(opts: {
                 if (transferFinished) return;
                 checkpoint.sessionUri = uri;
                 checkpoint.updatedAt = new Date().toISOString();
-                await saveCheckpoint(checkpoint);
-                if (!transferFinished) {
-                  callbacks.onCheckpointUpdate({ ...checkpoint });
+                if (isMultiChunkUpload || existingCkpt) {
+                  await saveCheckpoint(checkpoint);
+                  if (!transferFinished) {
+                    callbacks.onCheckpointUpdate({ ...checkpoint });
+                  }
                 }
               },
               onProgress: async (bytesUploaded, totalBytes, uri) => {
@@ -1177,13 +1182,15 @@ export async function executeSyncPlans(opts: {
                   }
                   checkpoint.bytesTransferred = nextOffset;
                   checkpoint.updatedAt = new Date().toISOString();
-                  await saveCheckpoint(checkpoint);
-                  callbacks.onCheckpointUpdate({ ...checkpoint });
-                  activeTransfers.set(transferId, {
-                    ...activeEntry,
-                    bytesTransferred: nextOffset,
-                  });
-                  emitActiveTransfers();
+                  if (nextOffset < remoteFile.size) {
+                    await saveCheckpoint(checkpoint);
+                    callbacks.onCheckpointUpdate({ ...checkpoint });
+                    activeTransfers.set(transferId, {
+                      ...activeEntry,
+                      bytesTransferred: nextOffset,
+                    });
+                    emitActiveTransfers();
+                  }
                 },
               });
             } finally {
@@ -1206,13 +1213,15 @@ export async function executeSyncPlans(opts: {
                 }
                 checkpoint.bytesTransferred = nextOffset;
                 checkpoint.updatedAt = new Date().toISOString();
-                await saveCheckpoint(checkpoint);
-                callbacks.onCheckpointUpdate({ ...checkpoint });
-                activeTransfers.set(transferId, {
-                  ...activeEntry,
-                  bytesTransferred: nextOffset,
-                });
-                emitActiveTransfers();
+                if (nextOffset < remoteFile.size) {
+                  await saveCheckpoint(checkpoint);
+                  callbacks.onCheckpointUpdate({ ...checkpoint });
+                  activeTransfers.set(transferId, {
+                    ...activeEntry,
+                    bytesTransferred: nextOffset,
+                  });
+                  emitActiveTransfers();
+                }
               },
             });
             triggerBrowserDownload(new Blob(parts, { type: remoteFile.mimeType }), remoteFile.name);

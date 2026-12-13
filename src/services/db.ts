@@ -284,6 +284,37 @@ export async function hydrateDatabase(): Promise<HydratedStore> {
 
   logs.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
 
+  // Auto-clean any stale 100%-completed or already-manifested checkpoints left over from earlier runs
+  const manifestByKey = new Map(manifest.map((m) => [m.key, m]));
+  const staleCheckpointIds: string[] = [];
+  const cleanedCheckpoints: TransferCheckpoint[] = [];
+
+  for (const ckpt of checkpoints) {
+    const isComplete = ckpt.totalBytes <= 0 || ckpt.bytesTransferred >= ckpt.totalBytes;
+    const manifestEntry = manifestByKey.get(`${ckpt.pairId}::${ckpt.relativePath}`);
+    const alreadySynced = Boolean(
+      manifestEntry &&
+        (manifestEntry.localSize === ckpt.totalBytes ||
+          manifestEntry.remoteSize === ckpt.totalBytes)
+    );
+    if (isComplete || alreadySynced) {
+      staleCheckpointIds.push(ckpt.transferId);
+      continue;
+    }
+    cleanedCheckpoints.push(
+      ckpt.status === 'in_progress' ? { ...ckpt, status: 'paused' } : ckpt
+    );
+  }
+
+  if (staleCheckpointIds.length > 0) {
+    const tx = db.transaction('checkpoints', 'readwrite');
+    for (const id of staleCheckpointIds) {
+      await tx.store.delete(id);
+    }
+    await tx.done;
+  }
+  checkpoints = cleanedCheckpoints;
+
   const mergedSettings: AppSettings = {
     ...DEFAULT_APP_SETTINGS,
     ...(unpackedSettings || {}),
