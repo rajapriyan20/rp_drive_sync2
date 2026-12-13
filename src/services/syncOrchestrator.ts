@@ -615,6 +615,22 @@ export async function executeSyncPlans(opts: {
             totalBytes: fileBlob.size,
             resumed: wasResumed,
           };
+          const checkpoint: TransferCheckpoint = {
+            transferId,
+            pairId: pair.id,
+            pairName: pair.name,
+            fileName: targetFileName,
+            relativePath: action.relativePath,
+            direction: 'upload',
+            sessionUri: existingCkpt?.sessionUri,
+            bytesTransferred: existingCkpt?.bytesTransferred || 0,
+            totalBytes: fileBlob.size,
+            chunkSizeBytes,
+            status: 'in_progress',
+            updatedAt: new Date().toISOString(),
+          };
+
+          let transferFinished = false;
           activeTransfers.set(transferId, activeEntry);
 
           const activeCount = activeTransfers.size;
@@ -635,35 +651,21 @@ export async function executeSyncPlans(opts: {
             currentItem: action.relativePath,
           });
 
-          const parentSubPath = targetRelativePath.includes('/')
-            ? targetRelativePath.slice(0, targetRelativePath.lastIndexOf('/'))
-            : '';
-          const parentFolderId = await ensureDriveFolderPath(
-            accessToken,
-            pair.remoteFolderId || 'root',
-            parentSubPath,
-            folderIdMap,
-            inFlightFolders
-          );
-
-          const checkpoint: TransferCheckpoint = {
-            transferId,
-            pairId: pair.id,
-            pairName: pair.name,
-            fileName: targetFileName,
-            relativePath: action.relativePath,
-            direction: 'upload',
-            sessionUri: existingCkpt?.sessionUri,
-            bytesTransferred: existingCkpt?.bytesTransferred || 0,
-            totalBytes: fileBlob.size,
-            chunkSizeBytes,
-            status: 'in_progress',
-            updatedAt: new Date().toISOString(),
-          };
-          await saveCheckpoint(checkpoint);
-          callbacks.onCheckpointUpdate(checkpoint);
-
           try {
+            const parentSubPath = targetRelativePath.includes('/')
+              ? targetRelativePath.slice(0, targetRelativePath.lastIndexOf('/'))
+              : '';
+            const parentFolderId = await ensureDriveFolderPath(
+              accessToken,
+              pair.remoteFolderId || 'root',
+              parentSubPath,
+              folderIdMap,
+              inFlightFolders
+            );
+
+            await saveCheckpoint(checkpoint);
+            callbacks.onCheckpointUpdate({ ...checkpoint });
+
             const uploaded = await resumableUploadFile({
               accessToken,
               file: fileBlob,
@@ -675,28 +677,38 @@ export async function executeSyncPlans(opts: {
               chunkSizeBytes,
               signal,
               onSessionCreated: async (uri) => {
+                if (transferFinished) return;
                 checkpoint.sessionUri = uri;
                 checkpoint.updatedAt = new Date().toISOString();
                 await saveCheckpoint(checkpoint);
-                callbacks.onCheckpointUpdate({ ...checkpoint });
+                if (!transferFinished) {
+                  callbacks.onCheckpointUpdate({ ...checkpoint });
+                }
               },
               onProgress: async (bytesUploaded, totalBytes, uri) => {
+                if (transferFinished) return;
                 checkpoint.sessionUri = uri;
                 checkpoint.bytesTransferred = bytesUploaded;
                 checkpoint.totalBytes = totalBytes;
                 checkpoint.updatedAt = new Date().toISOString();
-                await saveCheckpoint(checkpoint);
-                callbacks.onCheckpointUpdate({ ...checkpoint });
 
-                activeTransfers.set(transferId, {
-                  ...activeEntry,
-                  bytesTransferred: bytesUploaded,
-                  totalBytes,
-                });
-                emitActiveTransfers();
+                const isCompleteCallback = totalBytes === 0 || bytesUploaded >= totalBytes;
+                if (!isCompleteCallback) {
+                  activeTransfers.set(transferId, {
+                    ...activeEntry,
+                    bytesTransferred: bytesUploaded,
+                    totalBytes,
+                  });
+                  emitActiveTransfers();
+                  await saveCheckpoint(checkpoint);
+                  if (!transferFinished) {
+                    callbacks.onCheckpointUpdate({ ...checkpoint });
+                  }
+                }
               },
             });
 
+            transferFinished = true;
             activeTransfers.delete(transferId);
             await deleteCheckpoint(transferId);
             callbacks.onCheckpointRemoved(transferId);
@@ -720,8 +732,18 @@ export async function executeSyncPlans(opts: {
 
             summary.uploaded++;
             actionsCompleted++;
+            const remainingActive = activeTransfers.size;
             callbacks.onSummaryUpdate?.({ ...summary });
+            callbacks.onStatusMessage(
+              remainingActive > 1
+                ? `Uploading ${remainingActive} files in parallel (${summary.uploaded}/${orderedUploads.length})...`
+                : `Uploaded ${summary.uploaded}/${orderedUploads.length} files...`
+            );
             emitActiveTransfers({
+              headline:
+                remainingActive > 0 && effectiveConcurrency > 1
+                  ? `Uploading to "${pair.name}" (${remainingActive} active)`
+                  : `Uploading to "${pair.name}"`,
               logEvent: wasResumed
                 ? `Resumed & uploaded ${targetFileName} (${formatBytes(fileBlob.size)})`
                 : `Uploaded ${targetFileName} (${formatBytes(fileBlob.size)})`,
@@ -734,15 +756,17 @@ export async function executeSyncPlans(opts: {
               pairName: pair.name,
               kind: action.type === 'conflict_keep_both' ? 'conflict_resolved' : 'uploaded',
               title: action.type === 'conflict_keep_both' ? 'Conflict resolved' : 'Uploaded',
-              subtitle: wasResumed && existingCkpt
-                ? `Resumed from ${Math.round((existingCkpt.bytesTransferred / Math.max(1, fileBlob.size)) * 100)}% (${settings.chunkSizeMB} MB chunks)`
-                : action.reason,
+              subtitle:
+                wasResumed && existingCkpt
+                  ? `Resumed from ${Math.round((existingCkpt.bytesTransferred / Math.max(1, fileBlob.size)) * 100)}% (${settings.chunkSizeMB} MB chunks)`
+                  : action.reason,
               filePath: `${pair.remotePath.replace(/\/+$/, '')}/${targetRelativePath}`,
               fileSizeBytes: fileBlob.size,
               timestamp: new Date().toISOString(),
               severity: 'success',
             });
           } catch (err) {
+            transferFinished = true;
             activeTransfers.delete(transferId);
             if ((err as Error)?.name === 'AbortError' || signal.aborted) {
               checkpoint.status = 'paused';
@@ -776,6 +800,9 @@ export async function executeSyncPlans(opts: {
               timestamp: new Date().toISOString(),
               severity: 'error',
             });
+          } finally {
+            transferFinished = true;
+            activeTransfers.delete(transferId);
           }
         },
       });

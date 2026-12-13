@@ -281,8 +281,12 @@ export interface ResumableUploadOptions {
   existingSessionUri?: string;
   chunkSizeBytes: number;
   signal?: AbortSignal;
-  onSessionCreated?: (sessionUri: string) => void;
-  onProgress?: (bytesUploaded: number, totalBytes: number, sessionUri: string) => void;
+  onSessionCreated?: (sessionUri: string) => void | Promise<void>;
+  onProgress?: (
+    bytesUploaded: number,
+    totalBytes: number,
+    sessionUri: string
+  ) => void | Promise<void>;
 }
 
 export async function resumableUploadFile(
@@ -324,7 +328,7 @@ export async function resumableUploadFile(
       }
       if (probeRes.status === 308) {
         offset = parseDriveResumeRange(probeRes.headers.get('Range'));
-        onProgress?.(offset, file.size, sessionUri);
+        await onProgress?.(offset, file.size, sessionUri);
       } else {
         // Session expired (404/410) -> initiate fresh resumable session
         sessionUri = '';
@@ -366,7 +370,7 @@ export async function resumableUploadFile(
       throw new Error('Google Drive did not return a resumable upload session URI');
     }
     sessionUri = loc;
-    onSessionCreated?.(sessionUri);
+    await onSessionCreated?.(sessionUri);
   }
 
   // Handle zero-byte files cleanly
@@ -380,7 +384,7 @@ export async function resumableUploadFile(
       throw new Error(`Zero-byte upload failed (${emptyRes.status})`);
     }
     const done = await emptyRes.json();
-    onProgress?.(0, 0, sessionUri);
+    await onProgress?.(0, 0, sessionUri);
     return {
       id: done.id,
       size: 0,
@@ -421,7 +425,7 @@ export async function resumableUploadFile(
           });
           if (probeRes.status === 200 || probeRes.status === 201) {
             const done = await probeRes.json();
-            onProgress?.(file.size, file.size, sessionUri);
+            await onProgress?.(file.size, file.size, sessionUri);
             return {
               id: done.id,
               size: Number(done.size || file.size),
@@ -431,7 +435,7 @@ export async function resumableUploadFile(
           }
           if (probeRes.status === 308) {
             offset = parseDriveResumeRange(probeRes.headers.get('Range'));
-            onProgress?.(offset, file.size, sessionUri);
+            await onProgress?.(offset, file.size, sessionUri);
             continue;
           }
         } catch (probeErr) {
@@ -443,7 +447,7 @@ export async function resumableUploadFile(
 
     if (chunkRes.status === 200 || chunkRes.status === 201) {
       const done = await chunkRes.json();
-      onProgress?.(file.size, file.size, sessionUri);
+      await onProgress?.(file.size, file.size, sessionUri);
       return {
         id: done.id,
         size: Number(done.size || file.size),
@@ -456,7 +460,7 @@ export async function resumableUploadFile(
       consecutiveChunkRecoveries = 0;
       const ackedOffset = parseDriveResumeRange(chunkRes.headers.get('Range'));
       offset = ackedOffset > offset ? ackedOffset : slicePlan.endExclusive;
-      onProgress?.(offset, file.size, sessionUri);
+      await onProgress?.(offset, file.size, sessionUri);
       continue;
     }
 
