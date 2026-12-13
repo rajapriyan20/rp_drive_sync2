@@ -38,6 +38,7 @@ import {
   deleteAccount,
   deleteCheckpoint,
   deleteFolderPair,
+  getDirectoryHandle,
   hydrateDatabase,
   saveAccount,
   saveDirectoryHandle,
@@ -50,6 +51,7 @@ import { fetchDriveAbout } from './services/driveApi';
 import {
   clearAllMobileSelections,
   clearMobileFolderFiles,
+  ensureDirectoryPermission,
   pickLocalDirectory,
   registerMobileFolderFiles,
 } from './services/localFs';
@@ -660,26 +662,65 @@ export default function App() {
 
   // Trigger sync for all enabled pairs or one specific pair
   const handleTriggerSync = useCallback(
-    async (targetPairs?: FolderPair[]) => {
+    async (targetPairs?: FolderPair[], options?: { background?: boolean }) => {
       if (status.engineState === 'syncing') return;
+      const isBackground = Boolean(options?.background);
 
       if (accounts.length === 0) {
-        showToast('info', 'Sign in with Google Drive on the Status tab first.');
-        setActiveTab('status');
+        if (!isBackground) {
+          showToast('info', 'Sign in with Google Drive on the Status tab first.');
+          setActiveTab('status');
+        }
         return;
       }
 
       const pairsToSync = targetPairs || pairs.filter((p) => p.enabled);
       if (pairsToSync.length === 0) {
-        showToast(
-          'info',
-          'Add and enable a folder pair in Synced folders to begin syncing.'
-        );
-        setActiveTab('folders');
+        if (!isBackground) {
+          showToast(
+            'info',
+            'Add and enable a folder pair in Synced folders to begin syncing.'
+          );
+          setActiveTab('folders');
+        }
         return;
       }
 
-      // Seamless 1-tap Google Drive session refresh if a page reload / GitHub update cleared the in-memory token
+      // 1. Pre-authorize local folder handles IMMEDIATELY while the user's tap/click
+      // activation is fresh — BEFORE Google sign-in popups or long Drive scans expire it!
+      for (const pair of pairsToSync) {
+        if (!pair.localHandleKey) continue;
+        const dirHandle = await getDirectoryHandle(pair.localHandleKey);
+        if (!dirHandle) continue;
+        const permStatus = await ensureDirectoryPermission(
+          dirHandle,
+          pair.syncMode === 'upload_only' ? 'read' : 'readwrite',
+          { allowPrompt: !isBackground }
+        );
+        if (permStatus === 'needs_user_activation') {
+          setStatus((prev) => {
+            const nextStatus: SyncStatusState = {
+              ...prev,
+              engineState: 'paused',
+              statusMessage: 'Folder permission needed (tap Resume)',
+              resumablePairIds: pairsToSync.map((p) => p.id),
+            };
+            void saveStatus(nextStatus);
+            return nextStatus;
+          });
+          showToast(
+            'info',
+            `Browser security requires a quick tap to re-authorize "${pair.localPath}" after an app update or refresh. Tap Resume sync to continue.`
+          );
+          return;
+        }
+        if (permStatus === 'denied') {
+          showToast('error', `Permission denied for local folder "${pair.localPath}".`);
+          return;
+        }
+      }
+
+      // 2. Seamless 1-tap Google Drive session refresh if a page reload / GitHub update cleared the in-memory token
       let effectiveAccounts = accounts;
       const neededGoogleAccountIds = new Set(pairsToSync.map((p) => p.accountId));
       const staleGoogleAcc = accounts.find(
@@ -690,6 +731,19 @@ export default function App() {
       );
 
       if (staleGoogleAcc) {
+        if (isBackground) {
+          setStatus((prev) => {
+            const nextStatus: SyncStatusState = {
+              ...prev,
+              engineState: 'paused',
+              statusMessage: 'Session refresh needed (tap Resume)',
+              resumablePairIds: pairsToSync.map((p) => p.id),
+            };
+            void saveStatus(nextStatus);
+            return nextStatus;
+          });
+          return;
+        }
         setAuthError(null);
         setIsSigningIn(true);
         showToast(
@@ -762,6 +816,7 @@ export default function App() {
           manifest,
           settings,
           signal: scanController.signal,
+          allowPermissionPrompt: !isBackground,
           onProgress: (msg) => setStatus((prev) => ({ ...prev, statusMessage: msg })),
           onLiveProgress: applyLivePatch,
         });
@@ -933,7 +988,7 @@ export default function App() {
 
       if (allTokensReady) {
         showToast('info', 'Connection restored — resuming sync automatically from saved checkpoints.');
-        void handleTriggerSync(targetPairs);
+        void handleTriggerSync(targetPairs, { background: true });
       } else {
         showToast('info', 'Connection restored — tap Resume sync to continue from saved checkpoints.');
       }
@@ -960,7 +1015,7 @@ export default function App() {
     const ms = settings.intervalMinutes * 60 * 1000;
     const timer = window.setInterval(() => {
       if (status.engineState === 'ready' && navigator.onLine) {
-        void handleTriggerSync();
+        void handleTriggerSync(undefined, { background: true });
       }
     }, ms);
     return () => window.clearInterval(timer);

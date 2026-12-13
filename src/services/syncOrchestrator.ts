@@ -77,10 +77,20 @@ export async function buildSyncPlans(opts: {
   manifest: ManifestEntry[];
   settings: AppSettings;
   signal?: AbortSignal;
+  allowPermissionPrompt?: boolean;
   onProgress?: (message: string) => void;
   onLiveProgress?: (patch: LiveProgressPatch) => void;
 }): Promise<{ contexts: PairExecutionContext[]; errors: SyncLogEntry[] }> {
-  const { pairs, accounts, manifest, settings, signal, onProgress, onLiveProgress } = opts;
+  const {
+    pairs,
+    accounts,
+    manifest,
+    settings,
+    signal,
+    allowPermissionPrompt = true,
+    onProgress,
+    onLiveProgress,
+  } = opts;
   const contexts: PairExecutionContext[] = [];
   const errors: SyncLogEntry[] = [];
   const accountMap = new Map(accounts.map((a) => [a.id, a]));
@@ -165,11 +175,27 @@ export async function buildSyncPlans(opts: {
     try {
       let localScan;
       if (dirHandle) {
-        const permOk = await ensureDirectoryPermission(
+        const permStatus = await ensureDirectoryPermission(
           dirHandle,
-          pair.syncMode === 'upload_only' ? 'read' : 'readwrite'
+          pair.syncMode === 'upload_only' ? 'read' : 'readwrite',
+          { allowPrompt: allowPermissionPrompt }
         );
-        if (!permOk) {
+        if (permStatus === 'needs_user_activation') {
+          errors.push({
+            id: makeId('err'),
+            sessionId: 'planning',
+            pairId: pair.id,
+            pairName: pair.name,
+            kind: 'error',
+            title: 'Folder permission needed',
+            subtitle: `Browser security requires a quick tap to re-authorize local folder "${pair.localPath}" after an app update or refresh. Tap Resume sync to grant access.`,
+            filePath: pair.localPath,
+            timestamp: new Date().toISOString(),
+            severity: 'warning',
+          });
+          continue;
+        }
+        if (permStatus === 'denied') {
           throw new Error(`Permission denied for local folder "${pair.localPath}"`);
         }
         localScan = await scanLocalDirectory(dirHandle, signal, (info) => {

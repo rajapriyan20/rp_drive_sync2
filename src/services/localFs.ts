@@ -157,16 +157,49 @@ export async function pickLocalDirectory(): Promise<FileSystemDirectoryHandle> {
   return w.showDirectoryPicker({ mode: 'readwrite' });
 }
 
-export async function ensureDirectoryPermission(
+export type DirectoryPermissionStatus =
+  | 'granted'
+  | 'denied'
+  | 'needs_user_activation';
+
+export async function queryDirectoryPermission(
   handle: FileSystemDirectoryHandle,
   mode: 'read' | 'readwrite' = 'readwrite'
-): Promise<boolean> {
+): Promise<PermissionState> {
   const permHandle = handle as PermissionCapableHandle;
-  if (!permHandle.queryPermission || !permHandle.requestPermission) return true;
+  if (!permHandle.queryPermission) return 'granted';
+  return permHandle.queryPermission({ mode });
+}
+
+export async function ensureDirectoryPermission(
+  handle: FileSystemDirectoryHandle,
+  mode: 'read' | 'readwrite' = 'readwrite',
+  options?: { allowPrompt?: boolean }
+): Promise<DirectoryPermissionStatus> {
+  const permHandle = handle as PermissionCapableHandle;
+  if (!permHandle.queryPermission || !permHandle.requestPermission) return 'granted';
+
   const current = await permHandle.queryPermission({ mode });
-  if (current === 'granted') return true;
-  const requested = await permHandle.requestPermission({ mode });
-  return requested === 'granted';
+  if (current === 'granted') return 'granted';
+
+  if (options?.allowPrompt === false) {
+    return 'needs_user_activation';
+  }
+
+  try {
+    const requested = await permHandle.requestPermission({ mode });
+    return requested === 'granted' ? 'granted' : 'denied';
+  } catch (err) {
+    const errName = (err as Error)?.name || '';
+    const errMsg = (err as Error)?.message || '';
+    if (
+      errName === 'SecurityError' ||
+      /user activation|gesture/i.test(errMsg)
+    ) {
+      return 'needs_user_activation';
+    }
+    throw err;
+  }
 }
 
 export async function scanLocalDirectory(
