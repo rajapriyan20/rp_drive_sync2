@@ -1,0 +1,1214 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Download,
+  LifeBuoy,
+  MoreVertical,
+  Pause,
+  RefreshCw,
+  Settings,
+} from 'lucide-react';
+import {
+  AppSettings,
+  CloudAccount,
+  DEFAULT_APP_SETTINGS,
+  FolderFilters,
+  FolderPair,
+  ManifestEntry,
+  SyncLogEntry,
+  SyncStatusState,
+  TransferCheckpoint,
+} from './types/sync';
+import { clearAccountToken, googleSignIn, initAuth, logout } from './services/auth';
+import {
+  appendLogEntries,
+  buildExportConfigJson,
+  clearAllLogs,
+  createCleanInitialStatus,
+  deleteAccount,
+  deleteCheckpoint,
+  deleteFolderPair,
+  hydrateDatabase,
+  saveAccount,
+  saveDirectoryHandle,
+  saveFolderPair,
+  saveSettings,
+  saveStatus,
+  wipeAllLocalData,
+} from './services/db';
+import { fetchDriveAbout } from './services/driveApi';
+import {
+  clearAllMobileSelections,
+  clearMobileFolderFiles,
+  pickLocalDirectory,
+  registerMobileFolderFiles,
+} from './services/localFs';
+import {
+  buildSyncPlans,
+  executeSyncPlans,
+  PairExecutionContext,
+  planHasDestructiveMutations,
+} from './services/syncOrchestrator';
+import { StatusView } from './components/StatusView';
+import { SyncHistoryView } from './components/SyncHistoryView';
+import { SyncedFoldersView } from './components/SyncedFoldersView';
+import { SettingsSectionId, SettingsView } from './components/SettingsView';
+import { FolderPairModal } from './components/FolderPairModal';
+import { FolderFiltersModal } from './components/FolderFiltersModal';
+import { ConfirmActionModal, ConfirmModalConfig } from './components/ConfirmActionModal';
+import { PinLockScreen } from './components/PinLockScreen';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+
+type PrimaryTab = 'status' | 'history' | 'folders';
+
+const TABS: Array<{ id: PrimaryTab; label: string }> = [
+  { id: 'status', label: 'Status' },
+  { id: 'history', label: 'Sync history' },
+  { id: 'folders', label: 'Synced folders' },
+];
+
+function downloadTextFile(filename: string, content: string, mime = 'application/json') {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export default function App() {
+  const [hydrated, setHydrated] = useState(false);
+  const [activeTab, setActiveTab] = useState<PrimaryTab>('status');
+  const [showSettings, setShowSettings] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('accounts');
+  const [overflowOpen, setOverflowOpen] = useState(false);
+
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [status, setStatus] = useState<SyncStatusState>(createCleanInitialStatus);
+  const [accounts, setAccounts] = useState<CloudAccount[]>([]);
+  const [pairs, setPairs] = useState<FolderPair[]>([]);
+  const [checkpoints, setCheckpoints] = useState<TransferCheckpoint[]>([]);
+  const [logs, setLogs] = useState<SyncLogEntry[]>([]);
+  const [manifest, setManifest] = useState<ManifestEntry[]>([]);
+
+  const [isLocked, setIsLocked] = useState(false);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [bannerMessage, setBannerMessage] = useState<{
+    tone: 'info' | 'error' | 'success';
+    text: string;
+  } | null>(null);
+
+  // Modals
+  const [pairModalOpen, setPairModalOpen] = useState(false);
+  const [editingPair, setEditingPair] = useState<FolderPair | null>(null);
+  const [filtersModalPair, setFiltersModalPair] = useState<FolderPair | null>(null);
+  const [confirmModal, setConfirmModal] = useState<ConfirmModalConfig | null>(null);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Hydrate encrypted IndexedDB vault on startup (zero sample data)
+  useEffect(() => {
+    let active = true;
+    hydrateDatabase()
+      .then((data) => {
+        if (!active) return;
+        setSettings(data.settings);
+        setStatus(data.status);
+        setAccounts(data.accounts);
+        setPairs(data.pairs);
+        setCheckpoints(data.checkpoints);
+        setLogs(data.logs);
+        setManifest(data.manifest);
+
+        const urlParams = new URLSearchParams(window.location.search);
+        const autostart = urlParams.get('autostart') === '1';
+        if (
+          !autostart &&
+          data.settings.security.pinEnabled &&
+          data.settings.security.pinRecord &&
+          data.settings.security.requirePinOnOpen
+        ) {
+          setIsLocked(true);
+        }
+        setHydrated(true);
+      })
+      .catch((err) => {
+        console.error('Failed to hydrate local vault:', err);
+        setHydrated(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Apply Light Sage / Dark Steel / System theme to <html>
+  useEffect(() => {
+    const applyTheme = () => {
+      const prefersDark =
+        typeof window !== 'undefined' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const shouldBeDark =
+        settings.theme === 'dark_steel' ||
+        (settings.theme === 'system' && prefersDark);
+      document.documentElement.classList.toggle('dark', shouldBeDark);
+      const themeMeta = document.querySelector('meta[name="theme-color"]');
+      if (themeMeta) {
+        themeMeta.setAttribute('content', shouldBeDark ? '#111613' : '#F7F9F4');
+      }
+    };
+
+    applyTheme();
+    if (settings.theme === 'system') {
+      const mql = window.matchMedia('(prefers-color-scheme: dark)');
+      mql.addEventListener('change', applyTheme);
+      return () => mql.removeEventListener('change', applyTheme);
+    }
+    return undefined;
+  }, [settings.theme]);
+
+  // Inactivity auto-lock timer (locks UI when PIN is enabled)
+  useEffect(() => {
+    if (
+      !hydrated ||
+      isLocked ||
+      !settings.security.pinEnabled ||
+      !settings.security.pinRecord ||
+      settings.security.autoLockMinutes <= 0
+    ) {
+      return;
+    }
+
+    const timeoutMs = settings.security.autoLockMinutes * 60 * 1000;
+    let timer = window.setTimeout(() => setIsLocked(true), timeoutMs);
+
+    const resetTimer = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setIsLocked(true), timeoutMs);
+    };
+
+    const events = ['pointerdown', 'keydown', 'touchstart'] as const;
+    for (const evt of events) window.addEventListener(evt, resetTimer, { passive: true });
+    return () => {
+      window.clearTimeout(timer);
+      for (const evt of events) window.removeEventListener(evt, resetTimer);
+    };
+  }, [
+    hydrated,
+    isLocked,
+    settings.security.pinEnabled,
+    settings.security.pinRecord,
+    settings.security.autoLockMinutes,
+  ]);
+
+  // Listen to Firebase Auth state changes (in-memory token lifecycle only)
+  useEffect(() => {
+    const unsub = initAuth(
+      (user) => {
+        const email = user.email?.toLowerCase();
+        if (!email) return;
+        setAccounts((prev) =>
+          prev.map((acc) =>
+            acc.email.toLowerCase() === email ? { ...acc, isConnected: true } : acc
+          )
+        );
+      },
+      () => {
+        setAccounts((prev) =>
+          prev.map((acc) =>
+            acc.provider === 'google_drive' ? { ...acc, isConnected: false } : acc
+          )
+        );
+      }
+    );
+    return unsub;
+  }, []);
+
+  const showToast = useCallback((tone: 'info' | 'error' | 'success', text: string) => {
+    setBannerMessage({ tone, text });
+    window.setTimeout(() => {
+      setBannerMessage((curr) => (curr?.text === text ? null : curr));
+    }, 5500);
+  }, []);
+
+  const handleUpdateSettings = useCallback((next: AppSettings) => {
+    setSettings(next);
+    void saveSettings(next);
+    const nextScheduled = next.autosyncEnabled
+      ? new Date(Date.now() + next.intervalMinutes * 60 * 1000).toISOString()
+      : null;
+    setStatus((prev) => {
+      const updated = { ...prev, nextScheduledAt: nextScheduled };
+      void saveStatus(updated);
+      return updated;
+    });
+  }, []);
+
+  // Google Drive OAuth Sign-In (real Firebase Auth popup + live Drive API storage quota)
+  const handleGoogleSignIn = useCallback(
+    async (forceSelect = false) => {
+      setIsSigningIn(true);
+      try {
+        const { user, accessToken } = await googleSignIn(forceSelect);
+        const about = await fetchDriveAbout(accessToken);
+        const accountId = `gdrive-${(about.email || user.uid).toLowerCase()}`;
+
+        const newAccount: CloudAccount = {
+          id: accountId,
+          provider: 'google_drive',
+          displayName: about.displayName || user.displayName || 'Google Drive',
+          email: about.email || user.email || '',
+          photoUrl: about.photoLink || user.photoURL || undefined,
+          storageUsedBytes: about.storageUsedBytes,
+          storageQuotaBytes: about.storageQuotaBytes,
+          isConnected: true,
+          connectedAt: new Date().toISOString(),
+        };
+
+        await saveAccount(newAccount);
+        setAccounts((prev) => [newAccount, ...prev.filter((a) => a.id !== accountId)]);
+        showToast('success', `Connected Google Drive (${newAccount.email}).`);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Google Drive sign-in was cancelled or failed.';
+        showToast('error', message);
+      } finally {
+        setIsSigningIn(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleAddWebdavAccount = useCallback(
+    (url: string, username: string, displayName: string) => {
+      const account: CloudAccount = {
+        id: `webdav-${Date.now()}`,
+        provider: 'webdav',
+        displayName,
+        email: `${username}@${new URL(url).hostname}`,
+        storageUsedBytes: 0,
+        storageQuotaBytes: 1024 * 1024 ** 3,
+        isConnected: true,
+        webdavUrl: url,
+        webdavUsername: username,
+        connectedAt: new Date().toISOString(),
+      };
+      void saveAccount(account);
+      setAccounts((prev) => [...prev, account]);
+      showToast('success', `Added WebDAV server "${displayName}".`);
+    },
+    [showToast]
+  );
+
+  const handleRemoveAccount = useCallback(
+    (account: CloudAccount) => {
+      setConfirmModal({
+        title: `Disconnect ${account.displayName}?`,
+        description: `This removes ${account.email} from RP Drive Sync and clears its active session token from device memory. Your files in Google Drive will not be deleted.`,
+        confirmLabel: 'Disconnect account',
+        tone: 'danger',
+        onConfirm: () => {
+          setConfirmModal(null);
+          clearAccountToken(account.email);
+          if (account.provider === 'google_drive') {
+            void logout();
+          }
+          void deleteAccount(account.id);
+          setAccounts((prev) => prev.filter((a) => a.id !== account.id));
+          showToast('info', `Disconnected ${account.email}.`);
+        },
+      });
+    },
+    [showToast]
+  );
+
+  // Execute approved on-device sync plans
+  const runApprovedSync = useCallback(
+    async (contexts: PairExecutionContext[], planningErrors: SyncLogEntry[]) => {
+      const sessionId = `session-${Date.now()}`;
+      const startIso = new Date().toISOString();
+      const startMs = Date.now();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      const sessionLogs: SyncLogEntry[] = [
+        {
+          id: `log-start-${Date.now()}`,
+          sessionId,
+          kind: 'session_start',
+          title: 'Sync started',
+          subtitle: `${contexts.length} folder ${contexts.length === 1 ? 'pair' : 'pairs'} queued`,
+          timestamp: startIso,
+          severity: 'info',
+        },
+        ...planningErrors.map((e) => ({ ...e, sessionId })),
+      ];
+
+      setLogs((prev) => [...sessionLogs.reverse(), ...prev]);
+      void appendLogEntries(sessionLogs);
+
+      setStatus((prev) => ({
+        ...prev,
+        engineState: 'syncing',
+        lastSyncStartedAt: startIso,
+        statusMessage: 'Syncing...',
+        activeSessionId: sessionId,
+      }));
+
+      try {
+        const summary = await executeSyncPlans({
+          sessionId,
+          contexts,
+          existingCheckpoints: checkpoints,
+          settings,
+          signal: controller.signal,
+          callbacks: {
+            onLog: (entry) => {
+              setLogs((prev) => [entry, ...prev]);
+              void appendLogEntries([entry]);
+            },
+            onCheckpointUpdate: (ckpt) => {
+              setCheckpoints((prev) => {
+                const exists = prev.some((c) => c.transferId === ckpt.transferId);
+                return exists
+                  ? prev.map((c) => (c.transferId === ckpt.transferId ? ckpt : c))
+                  : [ckpt, ...prev];
+              });
+            },
+            onCheckpointRemoved: (transferId) => {
+              setCheckpoints((prev) => prev.filter((c) => c.transferId !== transferId));
+            },
+            onStatusMessage: (msg) => {
+              setStatus((prev) => ({ ...prev, statusMessage: msg }));
+            },
+          },
+        });
+
+        const endIso = new Date().toISOString();
+        const durationSec = Math.max(1, Math.round((Date.now() - startMs) / 1000));
+        const nextScheduled = settings.autosyncEnabled
+          ? new Date(Date.now() + settings.intervalMinutes * 60 * 1000).toISOString()
+          : null;
+
+        const finishLog: SyncLogEntry = {
+          id: `log-end-${Date.now()}`,
+          sessionId,
+          kind: 'session_end',
+          title: 'Sync finished',
+          subtitle: `${summary.uploaded} uploaded · ${summary.downloaded} downloaded · ${summary.alreadySyncedSkipped} already synced skipped`,
+          timestamp: endIso,
+          severity: 'info',
+        };
+        setLogs((prev) => [finishLog, ...prev]);
+        void appendLogEntries([finishLog]);
+
+        const finalStatus: SyncStatusState = {
+          engineState: planningErrors.length > 0 ? 'error' : 'ready',
+          lastSyncStartedAt: startIso,
+          lastSyncEndedAt: endIso,
+          lastDurationSeconds: durationSec,
+          nextScheduledAt: nextScheduled,
+          statusMessage: planningErrors.length > 0 ? 'Completed with errors' : 'Ready',
+          recentChanges: summary,
+          activeSessionId: null,
+        };
+        setStatus(finalStatus);
+        void saveStatus(finalStatus);
+
+        const hydratedAfter = await hydrateDatabase();
+        setManifest(hydratedAfter.manifest);
+
+        if (
+          settings.notifications.onComplete &&
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted'
+        ) {
+          new Notification('RP Drive Sync complete', {
+            body: `${summary.uploaded} uploaded, ${summary.downloaded} downloaded, ${summary.alreadySyncedSkipped} already synced skipped.`,
+          });
+        }
+      } catch (err) {
+        const isPaused = (err as Error)?.name === 'AbortError';
+        const endIso = new Date().toISOString();
+        const durationSec = Math.max(1, Math.round((Date.now() - startMs) / 1000));
+
+        const abortLog: SyncLogEntry = {
+          id: `log-abort-${Date.now()}`,
+          sessionId,
+          kind: 'session_end',
+          title: isPaused ? 'Sync paused' : 'Sync interrupted',
+          subtitle: isPaused
+            ? 'Paused by user — active byte-offset checkpoints saved for resume'
+            : err instanceof Error
+              ? err.message
+              : 'Sync failed',
+          timestamp: endIso,
+          severity: isPaused ? 'warning' : 'error',
+        };
+        setLogs((prev) => [abortLog, ...prev]);
+        void appendLogEntries([abortLog]);
+
+        const nextStatus: SyncStatusState = {
+          ...status,
+          engineState: isPaused ? 'paused' : 'error',
+          lastSyncEndedAt: endIso,
+          lastDurationSeconds: durationSec,
+          statusMessage: isPaused ? 'Paused' : 'Error',
+          activeSessionId: null,
+        };
+        setStatus(nextStatus);
+        void saveStatus(nextStatus);
+      } finally {
+        abortControllerRef.current = null;
+      }
+    },
+    [checkpoints, settings, status]
+  );
+
+  // Trigger sync for all enabled pairs or one specific pair
+  const handleTriggerSync = useCallback(
+    async (targetPairs?: FolderPair[]) => {
+      if (status.engineState === 'syncing') return;
+
+      if (accounts.length === 0) {
+        showToast('info', 'Sign in with Google Drive on the Status tab first.');
+        setActiveTab('status');
+        return;
+      }
+
+      const pairsToSync = targetPairs || pairs.filter((p) => p.enabled);
+      if (pairsToSync.length === 0) {
+        showToast(
+          'info',
+          'Add and enable a folder pair in Synced folders to begin syncing.'
+        );
+        setActiveTab('folders');
+        return;
+      }
+
+      setStatus((prev) => ({
+        ...prev,
+        engineState: 'syncing',
+        statusMessage: 'Checking already-synced files...',
+      }));
+
+      try {
+        const { contexts, errors } = await buildSyncPlans({
+          pairs: pairsToSync,
+          accounts,
+          manifest,
+          settings,
+          onProgress: (msg) => setStatus((prev) => ({ ...prev, statusMessage: msg })),
+        });
+
+        if (contexts.length === 0 && errors.length > 0) {
+          const stampedErrors = errors.map((e) => ({
+            ...e,
+            sessionId: `plan-${Date.now()}`,
+          }));
+          setLogs((prev) => [...stampedErrors, ...prev]);
+          void appendLogEntries(stampedErrors);
+          setStatus((prev) => ({
+            ...prev,
+            engineState: 'error',
+            statusMessage: 'Action needed',
+          }));
+          showToast('error', errors[0].subtitle || 'Could not start sync.');
+          return;
+        }
+
+        // MANDATORY destructive / mutating confirmation gate before modifying or deleting user files
+        if (planHasDestructiveMutations(contexts)) {
+          const affectedItems: string[] = [];
+          let remoteDeletes = 0;
+          let localDeletes = 0;
+          let overwrites = 0;
+
+          for (const ctx of contexts) {
+            for (const a of ctx.plan.actions) {
+              if (a.type === 'delete_remote') {
+                remoteDeletes++;
+                affectedItems.push(`Delete in Drive: ${ctx.pair.remotePath}/${a.relativePath}`);
+              } else if (a.type === 'delete_local') {
+                localDeletes++;
+                affectedItems.push(`Delete locally: ${ctx.pair.localPath}/${a.relativePath}`);
+              } else if (a.type === 'upload_update' || a.type === 'download_update') {
+                overwrites++;
+                affectedItems.push(`Overwrite: ${a.relativePath}`);
+              }
+            }
+          }
+
+          setStatus((prev) => ({ ...prev, engineState: 'ready', statusMessage: 'Ready' }));
+
+          setConfirmModal({
+            title: 'Confirm file changes before syncing',
+            description: `This sync cycle will perform ${overwrites} overwrite(s), ${remoteDeletes} Google Drive deletion(s), and ${localDeletes} local deletion(s). Review affected items below before continuing.`,
+            items: affectedItems,
+            confirmLabel: 'Confirm & sync',
+            tone: remoteDeletes > 0 || localDeletes > 0 ? 'danger' : 'primary',
+            requirePin:
+              settings.security.pinEnabled && settings.security.requirePinForDestructive,
+            pinRecord: settings.security.pinRecord,
+            onConfirm: () => {
+              setConfirmModal(null);
+              void runApprovedSync(contexts, errors);
+            },
+          });
+          return;
+        }
+
+        await runApprovedSync(contexts, errors);
+      } catch (err) {
+        setStatus((prev) => ({
+          ...prev,
+          engineState: 'error',
+          statusMessage: 'Error',
+        }));
+        showToast('error', err instanceof Error ? err.message : 'Unable to start sync.');
+      }
+    },
+    [accounts, manifest, pairs, runApprovedSync, settings, showToast, status.engineState]
+  );
+
+  const handlePauseSync = useCallback(() => {
+    abortControllerRef.current?.abort();
+  }, []);
+
+  const handleResumeCheckpoint = useCallback(
+    (ckpt: TransferCheckpoint) => {
+      const targetPair = pairs.find((p) => p.id === ckpt.pairId);
+      if (!targetPair) {
+        showToast('error', 'The folder pair for this transfer was removed.');
+        return;
+      }
+      void handleTriggerSync([targetPair]);
+    },
+    [handleTriggerSync, pairs, showToast]
+  );
+
+  const handleDiscardCheckpoint = useCallback((transferId: string) => {
+    void deleteCheckpoint(transferId);
+    setCheckpoints((prev) => prev.filter((c) => c.transferId !== transferId));
+  }, []);
+
+  // Periodic Autosync scheduler while app is open
+  useEffect(() => {
+    if (!hydrated || !settings.autosyncEnabled || pairs.length === 0 || accounts.length === 0) {
+      return;
+    }
+    const ms = settings.intervalMinutes * 60 * 1000;
+    const timer = window.setInterval(() => {
+      if (status.engineState === 'ready' && navigator.onLine) {
+        void handleTriggerSync();
+      }
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [
+    hydrated,
+    settings.autosyncEnabled,
+    settings.intervalMinutes,
+    pairs.length,
+    accounts.length,
+    status.engineState,
+    handleTriggerSync,
+  ]);
+
+  // Folder pair CRUD handlers
+  const handleSavePair = useCallback(
+    async (
+      savedPair: FolderPair,
+      pickedHandle?: FileSystemDirectoryHandle,
+      pickedMobileFiles?: File[]
+    ) => {
+      if (pickedHandle && savedPair.localHandleKey) {
+        await saveDirectoryHandle(savedPair.localHandleKey, pickedHandle);
+        clearMobileFolderFiles(savedPair.id);
+      } else if (pickedMobileFiles && pickedMobileFiles.length > 0) {
+        registerMobileFolderFiles(savedPair.id, pickedMobileFiles, savedPair.localPath);
+      }
+      await saveFolderPair(savedPair);
+      setPairs((prev) => {
+        const exists = prev.some((p) => p.id === savedPair.id);
+        return exists
+          ? prev.map((p) => (p.id === savedPair.id ? savedPair : p))
+          : [...prev, savedPair];
+      });
+      setPairModalOpen(false);
+      setEditingPair(null);
+      showToast('success', `Saved folder pair "${savedPair.name}".`);
+    },
+    [showToast]
+  );
+
+  const handleTogglePairEnabled = useCallback((pairId: string, enabled: boolean) => {
+    setPairs((prev) =>
+      prev.map((p) => {
+        if (p.id !== pairId) return p;
+        const updated = { ...p, enabled };
+        void saveFolderPair(updated);
+        return updated;
+      })
+    );
+  }, []);
+
+  const handleSaveFilters = useCallback(
+    (pairId: string, filters: FolderFilters) => {
+      setPairs((prev) =>
+        prev.map((p) => {
+          if (p.id !== pairId) return p;
+          const updated = { ...p, filters };
+          void saveFolderPair(updated);
+          return updated;
+        })
+      );
+      setFiltersModalPair(null);
+      showToast('success', 'Updated folder filters.');
+    },
+    [showToast]
+  );
+
+  const handleLinkLocalFolder = useCallback(
+    async (pair: FolderPair) => {
+      try {
+        const handle = await pickLocalDirectory();
+        await saveDirectoryHandle(pair.id, handle);
+        clearMobileFolderFiles(pair.id);
+        const updated: FolderPair = {
+          ...pair,
+          localPath: handle.name,
+          localHandleKey: pair.id,
+        };
+        await saveFolderPair(updated);
+        setPairs((prev) => prev.map((p) => (p.id === pair.id ? updated : p)));
+        showToast('success', `Linked local folder "${handle.name}" to ${pair.name}.`);
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+        showToast(
+          'error',
+          err instanceof Error
+            ? err.message
+            : 'Local folder picker unavailable in this browser context.'
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const handleLinkMobileFiles = useCallback(
+    (pair: FolderPair, files: File[]) => {
+      const firstRel = (files[0] as File & { webkitRelativePath?: string })?.webkitRelativePath;
+      const folderName =
+        firstRel && firstRel.includes('/')
+          ? firstRel.split('/')[0]
+          : `${files.length} selected ${files.length === 1 ? 'file' : 'files'}`;
+      registerMobileFolderFiles(pair.id, files, folderName);
+      const updated: FolderPair = { ...pair, localPath: folderName };
+      void saveFolderPair(updated);
+      setPairs((prev) => prev.map((p) => (p.id === pair.id ? updated : p)));
+      showToast(
+        'success',
+        `Loaded ${files.length} local ${files.length === 1 ? 'file' : 'files'} on-device for "${pair.name}".`
+      );
+    },
+    [showToast]
+  );
+
+  const handleDeletePair = useCallback(
+    (pair: FolderPair) => {
+      setConfirmModal({
+        title: `Delete "${pair.name}"?`,
+        description:
+          'Removes this sync pair and its encrypted local manifest from RP Drive Sync. Your existing files on device and in Google Drive stay untouched.',
+        confirmLabel: 'Delete pair',
+        tone: 'danger',
+        onConfirm: () => {
+          setConfirmModal(null);
+          clearMobileFolderFiles(pair.id);
+          void deleteFolderPair(pair.id);
+          setPairs((prev) => prev.filter((p) => p.id !== pair.id));
+          showToast('info', `Deleted folder pair "${pair.name}".`);
+        },
+      });
+    },
+    [showToast]
+  );
+
+  const handleExportLogs = useCallback(() => {
+    const content = JSON.stringify(
+      {
+        app: 'RP Drive Sync',
+        exportedAt: new Date().toISOString(),
+        entries: logs,
+      },
+      null,
+      2
+    );
+    downloadTextFile(`rp-drive-sync-logs-${Date.now()}.json`, content);
+    showToast('success', 'Exported sync history logs.');
+  }, [logs, showToast]);
+
+  const handleClearLogs = useCallback(() => {
+    setConfirmModal({
+      title: 'Clear sync history?',
+      description: 'Permanently removes all audit log entries stored locally on this device.',
+      confirmLabel: 'Clear history',
+      tone: 'danger',
+      onConfirm: () => {
+        setConfirmModal(null);
+        void clearAllLogs();
+        setLogs([]);
+        showToast('info', 'Sync history cleared.');
+      },
+    });
+  }, [showToast]);
+
+  const handleExportConfig = useCallback(
+    async (passphrase?: string) => {
+      const json = await buildExportConfigJson(settings, pairs, passphrase);
+      const suffix = passphrase?.trim() ? 'encrypted-backup' : 'config';
+      downloadTextFile(`rp-drive-sync-${suffix}-${Date.now()}.json`, json);
+      showToast(
+        'success',
+        passphrase?.trim()
+          ? 'Exported AES-256-GCM encrypted backup file.'
+          : 'Exported portable JSON configuration.'
+      );
+    },
+    [pairs, settings, showToast]
+  );
+
+  const handleImportConfig = useCallback(
+    (importedSettings: Omit<AppSettings, 'security'>, importedPairs: FolderPair[]) => {
+      const merged: AppSettings = {
+        ...importedSettings,
+        security: settings.security,
+      };
+      handleUpdateSettings(merged);
+      setPairs(importedPairs);
+      for (const p of importedPairs) {
+        void saveFolderPair(p);
+      }
+      showToast('success', `Imported ${importedPairs.length} folder pair(s).`);
+    },
+    [handleUpdateSettings, settings.security, showToast]
+  );
+
+  const handleExportDiagnostics = useCallback(() => {
+    const diag = {
+      app: 'RP Drive Sync',
+      version: '1.0.0/20261213',
+      timestamp: new Date().toISOString(),
+      online: navigator.onLine,
+      onDeviceEncryption: 'AES-256-GCM (non-extractable CryptoKey)',
+      pairsCount: pairs.length,
+      activePairsCount: pairs.filter((p) => p.enabled).length,
+      pendingCheckpointsCount: checkpoints.length,
+      recentLogsCount: logs.length,
+      settingsSummary: {
+        autosyncEnabled: settings.autosyncEnabled,
+        intervalMinutes: settings.intervalMinutes,
+        chunkSizeMB: settings.chunkSizeMB,
+        parallelThreads: settings.parallelThreads,
+        conflictPolicy: settings.conflictPolicy,
+      },
+    };
+    downloadTextFile(
+      `rp-drive-sync-diagnostics-${Date.now()}.json`,
+      JSON.stringify(diag, null, 2)
+    );
+    showToast('success', 'Exported anonymized diagnostics report.');
+  }, [checkpoints.length, logs.length, pairs, settings, showToast]);
+
+  const handleWipeLocalData = useCallback(() => {
+    setConfirmModal({
+      title: 'Wipe all local device data?',
+      description:
+        'This permanently deletes all local folder pairs, encryption keys, manifests, history logs, and disconnects active Google Drive sessions on this device. Your files in Google Drive and on your phone storage are not deleted.',
+      confirmLabel: 'Wipe everything locally',
+      tone: 'danger',
+      requirePin: settings.security.pinEnabled,
+      pinRecord: settings.security.pinRecord,
+      onConfirm: async () => {
+        setConfirmModal(null);
+        abortControllerRef.current?.abort();
+        clearAllMobileSelections();
+        await logout();
+        await wipeAllLocalData();
+        setSettings(DEFAULT_APP_SETTINGS);
+        setStatus(createCleanInitialStatus());
+        setAccounts([]);
+        setPairs([]);
+        setCheckpoints([]);
+        setLogs([]);
+        setManifest([]);
+        setShowSettings(false);
+        setActiveTab('status');
+        showToast('info', 'All local vault data and session tokens have been wiped.');
+      },
+    });
+  }, [settings.security.pinEnabled, settings.security.pinRecord, showToast]);
+
+  const activePairsCount = pairs.filter((p) => p.enabled).length;
+  const isSyncing = status.engineState === 'syncing';
+
+  if (isLocked && settings.security.pinRecord) {
+    return (
+      <PinLockScreen
+        pinRecord={settings.security.pinRecord}
+        onUnlock={() => setIsLocked(false)}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#F7F9F4] text-[#18231A] dark:bg-[#111613] dark:text-[#E6EFE7]">
+      {/* Top App Bar (Strict 3-Zone Contract on Desktop) */}
+      <header className="sticky top-0 z-30 border-b border-[#DCE5D5] bg-[#F7F9F4]/95 backdrop-blur-sm dark:border-[#242F28] dark:bg-[#111613]/95">
+        <div className="mx-auto flex h-16 max-w-5xl items-center justify-between gap-8 px-4 sm:px-6">
+          {/* Zone 1: Single-line Brand Wordmark */}
+          <button
+            type="button"
+            onClick={() => {
+              setShowSettings(false);
+              setActiveTab('status');
+            }}
+            className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2E7D32] rounded-lg"
+          >
+            <img
+              src={`${import.meta.env.BASE_URL}icon.svg`}
+              alt=""
+              className="h-7 w-7 rounded-lg shrink-0"
+              aria-hidden="true"
+            />
+            <span className="font-display text-lg font-bold tracking-tight text-[#18231A] dark:text-[#E6EFE7]">
+              RP Drive Sync
+            </span>
+          </button>
+
+          {/* Zone 2: Clean Single-Line Navigation Links (Desktop) */}
+          {!showSettings && (
+            <nav
+              aria-label="Primary sections"
+              className="hidden md:flex items-center gap-6"
+            >
+              {TABS.map((tab) => {
+                const active = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`relative py-5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'text-[#1F5C24] font-semibold dark:text-[#81C784]'
+                        : 'text-[#546457] hover:text-[#18231A] dark:text-[#9AA99D] dark:hover:text-[#E6EFE7]'
+                    }`}
+                  >
+                    {tab.label}
+                    {active && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-[#2E7D32] dark:bg-[#66BB6A]"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          )}
+
+          {/* Zone 3: Primary Action + Overflow Menu */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (isSyncing) {
+                  handlePauseSync();
+                } else {
+                  void handleTriggerSync();
+                }
+              }}
+              aria-label={isSyncing ? 'Pause current sync' : 'Sync now'}
+              className="inline-flex items-center gap-2 rounded-xl bg-[#2E7D32] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#256728] dark:bg-[#388E3C] dark:hover:bg-[#2E7D32] transition-colors whitespace-nowrap shrink-0"
+            >
+              {isSyncing ? (
+                <>
+                  <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Pause</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Sync now</span>
+                </>
+              )}
+            </button>
+
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setOverflowOpen((v) => !v)}
+                aria-label="Open app menu"
+                aria-expanded={overflowOpen}
+                aria-haspopup="menu"
+                className="flex h-10 w-10 items-center justify-center rounded-xl text-[#3B4B3E] hover:bg-[#E4ECE0] dark:text-[#B5C6B8] dark:hover:bg-[#1E2722]"
+              >
+                <MoreVertical className="h-5 w-5" aria-hidden="true" />
+              </button>
+
+              {overflowOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-30"
+                    aria-hidden="true"
+                    onClick={() => setOverflowOpen(false)}
+                  />
+                  <div
+                    role="menu"
+                    className="absolute right-0 top-11 z-40 w-52 overflow-hidden rounded-xl border border-[#DCE5D5] bg-white py-1 shadow-xl dark:border-[#2E3C34] dark:bg-[#1B231E]"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setOverflowOpen(false);
+                        setSettingsSection('accounts');
+                        setShowSettings(true);
+                      }}
+                      className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-sm text-[#18231A] hover:bg-[#EFF3EA] dark:text-[#E6EFE7] dark:hover:bg-[#243028]"
+                    >
+                      <Settings className="h-4 w-4 text-[#546457] dark:text-[#9AA99D]" aria-hidden="true" />
+                      <span>Settings</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setOverflowOpen(false);
+                        handleExportLogs();
+                      }}
+                      className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-sm text-[#18231A] hover:bg-[#EFF3EA] dark:text-[#E6EFE7] dark:hover:bg-[#243028]"
+                    >
+                      <Download className="h-4 w-4 text-[#546457] dark:text-[#9AA99D]" aria-hidden="true" />
+                      <span>Export logs</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setOverflowOpen(false);
+                        setSettingsSection('diagnostics');
+                        setShowSettings(true);
+                      }}
+                      className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-sm text-[#18231A] hover:bg-[#EFF3EA] dark:text-[#E6EFE7] dark:hover:bg-[#243028]"
+                    >
+                      <LifeBuoy className="h-4 w-4 text-[#546457] dark:text-[#9AA99D]" aria-hidden="true" />
+                      <span>Diagnostics</span>
+                    </button>
+                    <div className="my-1 border-t border-[#E6EEE1] dark:border-[#27322C]" />
+                    <PWAInstallButton compact />
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Mobile 3-Tab Navigation Bar */}
+        {!showSettings && (
+          <nav
+            aria-label="Mobile primary sections"
+            role="tablist"
+            className="grid grid-cols-3 border-t border-[#E4ECE0] md:hidden dark:border-[#232D27]"
+          >
+            {TABS.map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`relative py-2.5 text-center text-xs font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'text-[#1F5C24] font-semibold dark:text-[#81C784]'
+                      : 'text-[#546457] dark:text-[#9AA99D]'
+                  }`}
+                >
+                  {tab.label}
+                  {active && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-x-4 bottom-0 h-0.5 rounded-full bg-[#2E7D32] dark:bg-[#66BB6A]"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        )}
+      </header>
+
+      {/* Main Content Container */}
+      <main className="mx-auto max-w-5xl px-4 py-6 pb-24 sm:px-6">
+        {bannerMessage && (
+          <div
+            role="status"
+            className={`mb-5 flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${
+              bannerMessage.tone === 'error'
+                ? 'border-[#F2B8B5] bg-[#FDECEB] text-[#8A1C1C] dark:border-[#63292B] dark:bg-[#311819] dark:text-[#FCA5A5]'
+                : bannerMessage.tone === 'success'
+                  ? 'border-[#B9DCB9] bg-[#E8F5E9] text-[#143B18] dark:border-[#2B4D30] dark:bg-[#1A2F1E] dark:text-[#CBEFCC]'
+                  : 'border-[#DCE5D5] bg-[#EFF3EA] text-[#18231A] dark:border-[#27322C] dark:bg-[#19201C] dark:text-[#E6EFE7]'
+            }`}
+          >
+            <span>{bannerMessage.text}</span>
+            <button
+              type="button"
+              onClick={() => setBannerMessage(null)}
+              className="text-xs font-medium underline whitespace-nowrap"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {!hydrated ? (
+          <div className="space-y-4">
+            <div className="h-56 animate-pulse rounded-2xl bg-[#EFF3EA] dark:bg-[#19201C]" />
+            <div className="h-40 animate-pulse rounded-2xl bg-[#EFF3EA] dark:bg-[#19201C]" />
+          </div>
+        ) : showSettings ? (
+          <SettingsView
+            initialSection={settingsSection}
+            settings={settings}
+            accounts={accounts}
+            pairs={pairs}
+            logsCount={logs.length}
+            isSigningIn={isSigningIn}
+            onBack={() => setShowSettings(false)}
+            onUpdateSettings={handleUpdateSettings}
+            onGoogleSignIn={handleGoogleSignIn}
+            onAddWebdavAccount={handleAddWebdavAccount}
+            onRemoveAccount={handleRemoveAccount}
+            onExportConfig={(passphrase) => void handleExportConfig(passphrase)}
+            onImportConfig={handleImportConfig}
+            onExportDiagnostics={handleExportDiagnostics}
+            onLockNow={() => setIsLocked(true)}
+            onWipeLocalData={handleWipeLocalData}
+          />
+        ) : activeTab === 'status' ? (
+          <StatusView
+            status={status}
+            settings={settings}
+            accounts={accounts}
+            checkpoints={checkpoints}
+            activePairsCount={activePairsCount}
+            isSigningIn={isSigningIn}
+            onJumpToHistory={() => setActiveTab('history')}
+            onGoogleSignIn={handleGoogleSignIn}
+            onResumeCheckpoint={handleResumeCheckpoint}
+            onPauseSync={handlePauseSync}
+            onDiscardCheckpoint={handleDiscardCheckpoint}
+            onOpenAccountsSettings={() => {
+              setSettingsSection('accounts');
+              setShowSettings(true);
+            }}
+          />
+        ) : activeTab === 'history' ? (
+          <SyncHistoryView
+            logs={logs}
+            density={settings.rowDensity}
+            onExportLogs={handleExportLogs}
+            onClearLogs={handleClearLogs}
+          />
+        ) : (
+          <SyncedFoldersView
+            pairs={pairs}
+            accounts={accounts}
+            settings={settings}
+            isSyncing={isSyncing}
+            onToggleMasterAutosync={(enabled) =>
+              handleUpdateSettings({ ...settings, autosyncEnabled: enabled })
+            }
+            onTogglePairEnabled={handleTogglePairEnabled}
+            onAddPair={() => {
+              setEditingPair(null);
+              setPairModalOpen(true);
+            }}
+            onEditPair={(pair) => {
+              setEditingPair(pair);
+              setPairModalOpen(true);
+            }}
+            onEditFilters={(pair) => setFiltersModalPair(pair)}
+            onSyncPairNow={(pair) => void handleTriggerSync([pair])}
+            onLinkLocalFolder={(pair) => void handleLinkLocalFolder(pair)}
+            onLinkMobileFiles={handleLinkMobileFiles}
+            onDeletePair={handleDeletePair}
+          />
+        )}
+      </main>
+
+      {/* Persistent Floating Action Button (FAB) on primary views */}
+      {!showSettings && hydrated && (
+        <button
+          type="button"
+          onClick={() => {
+            if (isSyncing) {
+              handlePauseSync();
+            } else {
+              void handleTriggerSync();
+            }
+          }}
+          aria-label={isSyncing ? 'Pause active sync' : 'Run manual sync'}
+          className="fixed bottom-6 right-6 z-30 inline-flex items-center gap-2.5 rounded-2xl bg-[#C8E6C9] px-5 py-3.5 text-sm font-semibold text-[#143B18] shadow-lg hover:bg-[#B7DFB9] active:scale-[0.98] dark:bg-[#234329] dark:text-[#D5F5D7] dark:hover:bg-[#2D5535] transition-all whitespace-nowrap"
+        >
+          {isSyncing ? (
+            <>
+              <Pause className="h-4 w-4" aria-hidden="true" />
+              <span>Pause</span>
+            </>
+          ) : (
+            <>
+              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+              <span>Sync</span>
+            </>
+          )}
+        </button>
+      )}
+
+      {/* Offline Status Banner */}
+      <OfflineIndicator />
+
+      {/* Modals */}
+      <FolderPairModal
+        isOpen={pairModalOpen}
+        editingPair={editingPair}
+        accounts={accounts}
+        onClose={() => {
+          setPairModalOpen(false);
+          setEditingPair(null);
+        }}
+        onSave={(pair, handle, mobileFiles) =>
+          void handleSavePair(pair, handle, mobileFiles)
+        }
+      />
+
+      <FolderFiltersModal
+        pair={filtersModalPair}
+        onClose={() => setFiltersModalPair(null)}
+        onSave={handleSaveFilters}
+      />
+
+      <ConfirmActionModal
+        config={confirmModal}
+        onCancel={() => setConfirmModal(null)}
+      />
+    </div>
+  );
+}

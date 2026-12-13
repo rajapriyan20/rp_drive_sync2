@@ -1,0 +1,8 @@
+{
+  "name": "RP Drive Sync",
+  "description": "Unrestricted, ad-free bidirectional file synchronization between local folders and Google Drive with cross-app deduplication and resumable chunked transfers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
