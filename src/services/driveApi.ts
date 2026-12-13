@@ -59,7 +59,18 @@ export async function fetchDriveAbout(accessToken: string): Promise<DriveAboutIn
     }
   );
   if (!res.ok) {
-    throw new Error(`Google Drive profile error (${res.status})`);
+    let detail = '';
+    try {
+      const errBody = await res.json();
+      detail = errBody?.error?.message ? `: ${errBody.error.message}` : '';
+    } catch {
+      // Ignore non-JSON error body
+    }
+    const err = new Error(`Google Drive API error (${res.status})${detail}`) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
   }
   const data = await res.json();
   return {

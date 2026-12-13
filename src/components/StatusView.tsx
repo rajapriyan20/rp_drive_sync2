@@ -21,6 +21,7 @@ import {
   SyncStatusState,
   TransferCheckpoint,
 } from '../types/sync';
+import { isStandalonePWA } from '../services/auth';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -31,8 +32,11 @@ interface StatusViewProps {
   checkpoints: TransferCheckpoint[];
   activePairsCount: number;
   isSigningIn: boolean;
+  authError: string | null;
+  onClearAuthError: () => void;
   onJumpToHistory: () => void;
   onGoogleSignIn: (forceSelect?: boolean) => void;
+  onGoogleRedirectSignIn: (forceSelect?: boolean) => void;
   onResumeCheckpoint: (checkpoint: TransferCheckpoint) => void;
   onPauseSync: () => void;
   onDiscardCheckpoint: (transferId: string) => void;
@@ -46,13 +50,17 @@ export const StatusView: React.FC<StatusViewProps> = ({
   checkpoints,
   activePairsCount,
   isSigningIn,
+  authError,
+  onClearAuthError,
   onJumpToHistory,
   onGoogleSignIn,
+  onGoogleRedirectSignIn,
   onResumeCheckpoint,
   onPauseSync,
   onDiscardCheckpoint,
   onOpenAccountsSettings,
 }) => {
+  const standalonePwa = isStandalonePWA();
   const hasConnectedGoogleAccount = accounts.some(
     (a) => a.provider === 'google_drive' && a.isConnected
   );
@@ -349,31 +357,59 @@ export const StatusView: React.FC<StatusViewProps> = ({
 
         {/* Clean ready-to-use Google Drive connection card when no account is connected */}
         {!hasConnectedGoogleAccount && (
-          <div className="rounded-2xl border border-[#DCE5D5] bg-[#EFF3EA] p-6 dark:border-[#27322C] dark:bg-[#19201C] flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="max-w-xl space-y-1.5">
-              <h3 className="text-sm font-semibold text-[#18231A] dark:text-[#E6EFE7]">
-                Connect your Google Drive
-              </h3>
-              <p className="text-sm text-[#4A5B4D] dark:text-[#A5B6A8]">
-                Sign in with Google to view live Drive storage, check files already synced by other apps, and transfer files directly from your device.
-              </p>
-              <p className="flex items-center gap-1.5 pt-1 text-xs text-[#546457] dark:text-[#93A597]">
-                <ShieldCheck
-                  className="h-4 w-4 shrink-0 text-[#2E7D32] dark:text-[#66BB6A]"
-                  aria-hidden="true"
+          <div className="rounded-2xl border border-[#DCE5D5] bg-[#EFF3EA] p-6 dark:border-[#27322C] dark:bg-[#19201C] space-y-4">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="max-w-xl space-y-1.5">
+                <h3 className="text-sm font-semibold text-[#18231A] dark:text-[#E6EFE7]">
+                  Connect your Google Drive
+                </h3>
+                <p className="text-sm text-[#4A5B4D] dark:text-[#A5B6A8]">
+                  Sign in with Google to view live Drive storage, check files already synced by other apps, and transfer files directly from your device.
+                </p>
+                <p className="flex items-center gap-1.5 pt-1 text-xs text-[#546457] dark:text-[#93A597]">
+                  <ShieldCheck
+                    className="h-4 w-4 shrink-0 text-[#2E7D32] dark:text-[#66BB6A]"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    100% on-device processing · AES-256-GCM local vault · Tokens stay in memory only
+                  </span>
+                </p>
+              </div>
+              <div className="shrink-0 flex flex-col items-start sm:items-end gap-2">
+                <GoogleSignInButton
+                  onClick={() => onGoogleSignIn(false)}
+                  disabled={isSigningIn}
+                  label={isSigningIn ? 'Connecting...' : 'Sign in with Google'}
                 />
-                <span>
-                  100% on-device processing · AES-256-GCM local vault · Tokens stay in memory only
-                </span>
-              </p>
+                {(standalonePwa || authError) && (
+                  <button
+                    type="button"
+                    disabled={isSigningIn}
+                    onClick={() => onGoogleRedirectSignIn(false)}
+                    className="text-xs font-medium text-[#2E7D32] underline-offset-2 hover:underline disabled:opacity-50 dark:text-[#81C784]"
+                  >
+                    Sign in via redirect (installed phone app)
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="shrink-0">
-              <GoogleSignInButton
-                onClick={() => onGoogleSignIn(false)}
-                disabled={isSigningIn}
-                label={isSigningIn ? 'Connecting...' : 'Sign in with Google'}
-              />
-            </div>
+
+            {authError && (
+              <div
+                role="alert"
+                className="flex items-start justify-between gap-3 rounded-xl border border-[#F2B8B5] bg-[#FDECEB] px-4 py-3 text-xs text-[#8A1C1C] dark:border-[#63292B] dark:bg-[#311819] dark:text-[#FCA5A5]"
+              >
+                <span className="leading-relaxed">{authError}</span>
+                <button
+                  type="button"
+                  onClick={onClearAuthError}
+                  className="shrink-0 font-semibold underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
           </div>
         )}
 

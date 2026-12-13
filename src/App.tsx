@@ -18,7 +18,16 @@ import {
   SyncStatusState,
   TransferCheckpoint,
 } from './types/sync';
-import { clearAccountToken, googleSignIn, initAuth, logout } from './services/auth';
+import { User } from 'firebase/auth';
+import {
+  clearAccountToken,
+  completeRedirectSignIn,
+  formatAuthError,
+  googleSignIn,
+  googleSignInWithRedirect,
+  initAuth,
+  logout,
+} from './services/auth';
 import {
   appendLogEntries,
   buildExportConfigJson,
@@ -95,6 +104,7 @@ export default function App() {
 
   const [isLocked, setIsLocked] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [bannerMessage, setBannerMessage] = useState<{
     tone: 'info' | 'error' | 'success';
     text: string;
@@ -227,9 +237,11 @@ export default function App() {
 
   const showToast = useCallback((tone: 'info' | 'error' | 'success', text: string) => {
     setBannerMessage({ tone, text });
-    window.setTimeout(() => {
-      setBannerMessage((curr) => (curr?.text === text ? null : curr));
-    }, 5500);
+    if (tone !== 'error') {
+      window.setTimeout(() => {
+        setBannerMessage((curr) => (curr?.text === text ? null : curr));
+      }, 5500);
+    }
   }, []);
 
   const handleUpdateSettings = useCallback((next: AppSettings) => {
@@ -245,35 +257,126 @@ export default function App() {
     });
   }, []);
 
-  // Google Drive OAuth Sign-In (real Firebase Auth popup + live Drive API storage quota)
+  const finalizeGoogleConnection = useCallback(
+    async (user: User, accessToken: string) => {
+      let displayName = user.displayName || 'Google Drive';
+      let email = user.email || '';
+      let photoUrl = user.photoURL || undefined;
+      let storageUsedBytes = 0;
+      let storageQuotaBytes = 15 * 1024 ** 3;
+      let profileWarning: string | null = null;
+
+      try {
+        const about = await fetchDriveAbout(accessToken);
+        displayName = about.displayName || displayName;
+        email = about.email || email;
+        photoUrl = about.photoLink || photoUrl;
+        storageUsedBytes = about.storageUsedBytes;
+        storageQuotaBytes = about.storageQuotaBytes;
+      } catch (profileErr) {
+        const statusCode =
+          typeof profileErr === 'object' && profileErr !== null && 'status' in profileErr
+            ? Number((profileErr as { status?: unknown }).status)
+            : 0;
+        const msg =
+          profileErr instanceof Error
+            ? profileErr.message
+            : 'Could not read Google Drive storage quota.';
+        // If Drive API explicitly denied access (401/403), surface the exact error persistently.
+        if (statusCode === 401 || statusCode === 403) {
+          throw new Error(msg);
+        }
+        profileWarning = msg;
+      }
+
+      const accountId = `gdrive-${(email || user.uid).toLowerCase()}`;
+      const newAccount: CloudAccount = {
+        id: accountId,
+        provider: 'google_drive',
+        displayName,
+        email,
+        photoUrl,
+        storageUsedBytes,
+        storageQuotaBytes,
+        isConnected: true,
+        connectedAt: new Date().toISOString(),
+      };
+
+      await saveAccount(newAccount);
+      setAccounts((prev) => [newAccount, ...prev.filter((a) => a.id !== accountId)]);
+      setAuthError(null);
+      if (profileWarning) {
+        showToast(
+          'info',
+          `Connected Google Drive (${newAccount.email || newAccount.displayName}). Storage telemetry will refresh on next sync.`
+        );
+      } else {
+        showToast(
+          'success',
+          `Connected Google Drive (${newAccount.email || newAccount.displayName}).`
+        );
+      }
+    },
+    [showToast]
+  );
+
+  // Complete any pending Google redirect sign-in (used inside installed phone PWAs)
+  useEffect(() => {
+    let active = true;
+    completeRedirectSignIn()
+      .then(async (result) => {
+        if (!active || !result) return;
+        setIsSigningIn(true);
+        try {
+          await finalizeGoogleConnection(result.user, result.accessToken);
+        } finally {
+          if (active) setIsSigningIn(false);
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        const message = formatAuthError(err);
+        setAuthError(message);
+        showToast('error', message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [finalizeGoogleConnection, showToast]);
+
+  // Google Drive OAuth Sign-In (Firebase Auth popup with automatic redirect fallback)
   const handleGoogleSignIn = useCallback(
     async (forceSelect = false) => {
+      setAuthError(null);
       setIsSigningIn(true);
       try {
-        const { user, accessToken } = await googleSignIn(forceSelect);
-        const about = await fetchDriveAbout(accessToken);
-        const accountId = `gdrive-${(about.email || user.uid).toLowerCase()}`;
-
-        const newAccount: CloudAccount = {
-          id: accountId,
-          provider: 'google_drive',
-          displayName: about.displayName || user.displayName || 'Google Drive',
-          email: about.email || user.email || '',
-          photoUrl: about.photoLink || user.photoURL || undefined,
-          storageUsedBytes: about.storageUsedBytes,
-          storageQuotaBytes: about.storageQuotaBytes,
-          isConnected: true,
-          connectedAt: new Date().toISOString(),
-        };
-
-        await saveAccount(newAccount);
-        setAccounts((prev) => [newAccount, ...prev.filter((a) => a.id !== accountId)]);
-        showToast('success', `Connected Google Drive (${newAccount.email}).`);
+        const result = await googleSignIn(forceSelect);
+        if (!result) {
+          // Redirect flow was initiated; browser will navigate away.
+          return;
+        }
+        await finalizeGoogleConnection(result.user, result.accessToken);
       } catch (err) {
-        const message =
-          err instanceof Error ? err.message : 'Google Drive sign-in was cancelled or failed.';
+        const message = formatAuthError(err);
+        setAuthError(message);
         showToast('error', message);
       } finally {
+        setIsSigningIn(false);
+      }
+    },
+    [finalizeGoogleConnection, showToast]
+  );
+
+  const handleGoogleRedirectSignIn = useCallback(
+    async (forceSelect = false) => {
+      setAuthError(null);
+      setIsSigningIn(true);
+      try {
+        await googleSignInWithRedirect(forceSelect);
+      } catch (err) {
+        const message = formatAuthError(err);
+        setAuthError(message);
+        showToast('error', message);
         setIsSigningIn(false);
       }
     },
@@ -1091,9 +1194,12 @@ export default function App() {
             pairs={pairs}
             logsCount={logs.length}
             isSigningIn={isSigningIn}
+            authError={authError}
+            onClearAuthError={() => setAuthError(null)}
             onBack={() => setShowSettings(false)}
             onUpdateSettings={handleUpdateSettings}
             onGoogleSignIn={handleGoogleSignIn}
+            onGoogleRedirectSignIn={handleGoogleRedirectSignIn}
             onAddWebdavAccount={handleAddWebdavAccount}
             onRemoveAccount={handleRemoveAccount}
             onExportConfig={(passphrase) => void handleExportConfig(passphrase)}
@@ -1110,8 +1216,11 @@ export default function App() {
             checkpoints={checkpoints}
             activePairsCount={activePairsCount}
             isSigningIn={isSigningIn}
+            authError={authError}
+            onClearAuthError={() => setAuthError(null)}
             onJumpToHistory={() => setActiveTab('history')}
             onGoogleSignIn={handleGoogleSignIn}
+            onGoogleRedirectSignIn={handleGoogleRedirectSignIn}
             onResumeCheckpoint={handleResumeCheckpoint}
             onPauseSync={handlePauseSync}
             onDiscardCheckpoint={handleDiscardCheckpoint}

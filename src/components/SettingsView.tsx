@@ -27,6 +27,7 @@ import {
   RowDensity,
   ThemePreference,
 } from '../types/sync';
+import { isStandalonePWA } from '../services/auth';
 import { derivePinDigest } from '../services/crypto';
 import { parseImportConfigJson } from '../services/db';
 import { isFileSystemAccessSupported } from '../services/localFs';
@@ -51,9 +52,12 @@ interface SettingsViewProps {
   pairs: FolderPair[];
   logsCount: number;
   isSigningIn: boolean;
+  authError: string | null;
+  onClearAuthError: () => void;
   onBack: () => void;
   onUpdateSettings: (next: AppSettings) => void;
   onGoogleSignIn: (forceSelect?: boolean) => void;
+  onGoogleRedirectSignIn: (forceSelect?: boolean) => void;
   onAddWebdavAccount: (url: string, username: string, displayName: string) => void;
   onRemoveAccount: (account: CloudAccount) => void;
   onExportConfig: (passphrase?: string) => void;
@@ -154,9 +158,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   pairs,
   logsCount,
   isSigningIn,
+  authError,
+  onClearAuthError,
   onBack,
   onUpdateSettings,
   onGoogleSignIn,
+  onGoogleRedirectSignIn,
   onAddWebdavAccount,
   onRemoveAccount,
   onExportConfig,
@@ -362,7 +369,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <Server className="h-4 w-4 text-[#2E7D32] dark:text-[#66BB6A]" aria-hidden="true" />
                 <span>Add WebDAV server</span>
               </button>
+              {(isStandalonePWA() || authError) && (
+                <button
+                  type="button"
+                  disabled={isSigningIn}
+                  onClick={() => onGoogleRedirectSignIn(true)}
+                  className="text-xs font-medium text-[#2E7D32] underline-offset-2 hover:underline disabled:opacity-50 dark:text-[#81C784]"
+                >
+                  Sign in via redirect (installed phone app)
+                </button>
+              )}
             </div>
+
+            {authError && (
+              <div
+                role="alert"
+                className="flex items-start justify-between gap-3 rounded-xl border border-[#F2B8B5] bg-[#FDECEB] px-4 py-3 text-xs text-[#8A1C1C] dark:border-[#63292B] dark:bg-[#311819] dark:text-[#FCA5A5]"
+              >
+                <span className="leading-relaxed">{authError}</span>
+                <button
+                  type="button"
+                  onClick={onClearAuthError}
+                  className="shrink-0 font-semibold underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
 
             {showWebdavForm && (
               <form
