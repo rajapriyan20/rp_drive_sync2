@@ -38,8 +38,9 @@ interface StatusViewProps {
   authError: string | null;
   onClearAuthError: () => void;
   onJumpToHistory: () => void;
-  onGoogleSignIn: (forceSelect?: boolean) => void;
-  onGoogleRedirectSignIn: (forceSelect?: boolean) => void;
+  onGoogleSignIn: (forceSelect?: boolean, loginHint?: string) => void;
+  onGoogleRedirectSignIn: (forceSelect?: boolean, loginHint?: string) => void;
+  onResumeSync: () => void;
   onResumeCheckpoint: (checkpoint: TransferCheckpoint) => void;
   onPauseSync: () => void;
   onDiscardCheckpoint: (transferId: string) => void;
@@ -59,15 +60,18 @@ export const StatusView: React.FC<StatusViewProps> = ({
   onJumpToHistory,
   onGoogleSignIn,
   onGoogleRedirectSignIn,
+  onResumeSync,
   onResumeCheckpoint,
   onPauseSync,
   onDiscardCheckpoint,
   onOpenAccountsSettings,
 }) => {
   const standalonePwa = isStandalonePWA();
-  const hasConnectedGoogleAccount = accounts.some(
-    (a) => a.provider === 'google_drive' && a.isConnected
-  );
+  const hasAnyGoogleAccount = accounts.some((a) => a.provider === 'google_drive');
+  const hasResumableSync =
+    !liveProgress &&
+    (status.engineState === 'paused' ||
+      (status.resumablePairIds && status.resumablePairIds.length > 0));
 
   const engineLabel =
     status.engineState === 'syncing'
@@ -91,6 +95,34 @@ export const StatusView: React.FC<StatusViewProps> = ({
     <div className="space-y-5">
       {liveProgress && (
         <LiveSyncPanel progress={liveProgress} onPause={onPauseSync} />
+      )}
+
+      {hasResumableSync && (
+        <section
+          aria-label="Resume interrupted sync"
+          className="flex flex-col gap-3 rounded-2xl border border-[#DFC996] bg-[#FFF8E6] p-5 sm:flex-row sm:items-center sm:justify-between dark:border-[#5C4920] dark:bg-[#241E12]"
+        >
+          <div className="min-w-0 space-y-1">
+            <h2 className="text-sm font-semibold text-[#5C3D00] dark:text-[#FDE68A]">
+              {status.engineState === 'paused'
+                ? 'Sync paused — ready to resume'
+                : status.interruptedByNetwork
+                  ? 'Sync interrupted by network drop — ready to resume'
+                  : 'Previous sync interrupted — ready to resume'}
+            </h2>
+            <p className="text-xs leading-relaxed text-[#7A5408] dark:text-[#E5C97B]">
+              Every completed file and active byte-offset checkpoint is saved in your encrypted local vault. Resuming picks up right where it stopped without re-uploading finished files.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onResumeSync}
+            className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-[#2E7D32] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#256728] dark:bg-[#388E3C] dark:hover:bg-[#2E7D32] whitespace-nowrap"
+          >
+            <Play className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Resume sync</span>
+          </button>
+        </section>
       )}
 
       {/* Top 2-column balanced grid on desktop, single vertical stack on phone */}
@@ -363,8 +395,8 @@ export const StatusView: React.FC<StatusViewProps> = ({
           </div>
         </div>
 
-        {/* Clean ready-to-use Google Drive connection card when no account is connected */}
-        {!hasConnectedGoogleAccount && (
+        {/* Clean ready-to-use Google Drive connection card when no Google account has been added yet */}
+        {!hasAnyGoogleAccount && (
           <div className="rounded-2xl border border-[#DCE5D5] bg-[#EFF3EA] p-6 dark:border-[#27322C] dark:bg-[#19201C] space-y-4">
             <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
               <div className="max-w-xl space-y-1.5">
@@ -456,8 +488,14 @@ export const StatusView: React.FC<StatusViewProps> = ({
                         </p>
                       </div>
                     </div>
-                    <span className="text-xs font-medium text-[#2E7D32] dark:text-[#81C784] whitespace-nowrap">
-                      {acc.isConnected ? 'Connected' : 'Reconnect needed'}
+                    <span
+                      className={`text-xs font-medium whitespace-nowrap ${
+                        acc.isConnected
+                          ? 'text-[#2E7D32] dark:text-[#81C784]'
+                          : 'text-[#8C5E00] dark:text-[#FCD34D]'
+                      }`}
+                    >
+                      {acc.isConnected ? 'Connected' : 'Session refresh needed'}
                     </span>
                   </div>
 
@@ -494,14 +532,47 @@ export const StatusView: React.FC<StatusViewProps> = ({
                   </dl>
 
                   {!acc.isConnected && acc.provider === 'google_drive' && (
-                    <button
-                      type="button"
-                      onClick={() => onGoogleSignIn(false)}
-                      className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#2E7D32] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#256728] whitespace-nowrap"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Reconnect session</span>
-                    </button>
+                    <div className="mt-4 space-y-2.5 border-t border-[#DCE5D5] pt-4 dark:border-[#27322C]">
+                      <p className="text-xs leading-relaxed text-[#546457] dark:text-[#9AA99D]">
+                        Your account is still saved. For security, Google Drive tokens stay in memory only and clear on page refresh or app update — tap below or press Sync now to refresh in 1 tap.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          disabled={isSigningIn}
+                          onClick={() => onGoogleSignIn(false, acc.email)}
+                          className="inline-flex items-center gap-2 rounded-lg bg-[#2E7D32] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#256728] disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{isSigningIn ? 'Refreshing...' : 'Refresh session (1 tap)'}</span>
+                        </button>
+                        {(standalonePwa || authError) && (
+                          <button
+                            type="button"
+                            disabled={isSigningIn}
+                            onClick={() => onGoogleRedirectSignIn(false, acc.email)}
+                            className="text-xs font-medium text-[#2E7D32] underline-offset-2 hover:underline disabled:opacity-50 dark:text-[#81C784]"
+                          >
+                            Refresh via redirect
+                          </button>
+                        )}
+                      </div>
+                      {authError && (
+                        <div
+                          role="alert"
+                          className="flex items-start justify-between gap-3 rounded-xl border border-[#F2B8B5] bg-[#FDECEB] px-3.5 py-2.5 text-xs text-[#8A1C1C] dark:border-[#63292B] dark:bg-[#311819] dark:text-[#FCA5A5]"
+                        >
+                          <span className="leading-relaxed">{authError}</span>
+                          <button
+                            type="button"
+                            onClick={onClearAuthError}
+                            className="shrink-0 font-semibold underline"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   )}
                 </article>
               );

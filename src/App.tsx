@@ -24,6 +24,7 @@ import {
   clearAccountToken,
   completeRedirectSignIn,
   formatAuthError,
+  getAccessToken,
   googleSignIn,
   googleSignInWithRedirect,
   initAuth,
@@ -130,7 +131,13 @@ export default function App() {
         if (!active) return;
         setSettings(data.settings);
         setStatus(data.status);
-        setAccounts(data.accounts);
+        setAccounts(
+          data.accounts.map((acc) =>
+            acc.provider === 'google_drive'
+              ? { ...acc, isConnected: Boolean(getAccessToken(acc.email)) }
+              : acc
+          )
+        );
         setPairs(data.pairs);
         setCheckpoints(data.checkpoints);
         setLogs(data.logs);
@@ -350,11 +357,15 @@ export default function App() {
 
   // Google Drive OAuth Sign-In (Firebase Auth popup with automatic redirect fallback)
   const handleGoogleSignIn = useCallback(
-    async (forceSelect = false) => {
+    async (forceSelect = false, loginHint?: string) => {
+      const effectiveHint =
+        !forceSelect
+          ? loginHint || accounts.find((a) => a.provider === 'google_drive')?.email
+          : undefined;
       setAuthError(null);
       setIsSigningIn(true);
       try {
-        const result = await googleSignIn(forceSelect);
+        const result = await googleSignIn(forceSelect, effectiveHint);
         if (!result) {
           // Redirect flow was initiated; browser will navigate away.
           return;
@@ -368,15 +379,19 @@ export default function App() {
         setIsSigningIn(false);
       }
     },
-    [finalizeGoogleConnection, showToast]
+    [accounts, finalizeGoogleConnection, showToast]
   );
 
   const handleGoogleRedirectSignIn = useCallback(
-    async (forceSelect = false) => {
+    async (forceSelect = false, loginHint?: string) => {
+      const effectiveHint =
+        !forceSelect
+          ? loginHint || accounts.find((a) => a.provider === 'google_drive')?.email
+          : undefined;
       setAuthError(null);
       setIsSigningIn(true);
       try {
-        await googleSignInWithRedirect(forceSelect);
+        await googleSignInWithRedirect(forceSelect, effectiveHint);
       } catch (err) {
         const message = formatAuthError(err);
         setAuthError(message);
@@ -384,7 +399,7 @@ export default function App() {
         setIsSigningIn(false);
       }
     },
-    [showToast]
+    [accounts, showToast]
   );
 
   const handleAddWebdavAccount = useCallback(
@@ -430,46 +445,51 @@ export default function App() {
     [showToast]
   );
 
-  const applyLivePatch = useCallback((patch: LiveProgressPatch) => {
-    const { logEvent, ...fields } = patch;
-    setLiveProgress((prev) => {
-      const base: LiveSyncProgress = prev || {
-        phase: 'scanning_local',
-        pairName: fields.pairName || 'Folder sync',
-        pairIndex: 1,
-        totalPairs: 1,
-        headline: 'Starting sync...',
-        startedAt: Date.now(),
-        localFilesScanned: 0,
-        localBytesScanned: 0,
-        remoteFilesScanned: 0,
-        remoteFoldersScanned: 0,
-        checksumsCompleted: 0,
-        checksumsTotal: 0,
-        actionsCompleted: 0,
-        actionsTotal: 0,
-        uploadedCount: 0,
-        downloadedCount: 0,
-        skippedCount: 0,
-        currentFileBytes: 0,
-        currentFileTotalBytes: 0,
-        recentEvents: [],
-      };
-      const timeTag = new Date().toLocaleTimeString([], {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
+  const applyLivePatch = useCallback(
+    (patch: LiveProgressPatch) => {
+      const { logEvent, ...fields } = patch;
+      setLiveProgress((prev) => {
+        const base: LiveSyncProgress = prev || {
+          phase: 'scanning_local',
+          pairName: fields.pairName || 'Folder sync',
+          pairIndex: 1,
+          totalPairs: 1,
+          headline: 'Starting sync...',
+          startedAt: Date.now(),
+          localFilesScanned: 0,
+          localBytesScanned: 0,
+          remoteFilesScanned: 0,
+          remoteFoldersScanned: 0,
+          checksumsCompleted: 0,
+          checksumsTotal: 0,
+          actionsCompleted: 0,
+          actionsTotal: 0,
+          uploadedCount: 0,
+          downloadedCount: 0,
+          skippedCount: 0,
+          currentFileBytes: 0,
+          currentFileTotalBytes: 0,
+          parallelConcurrency: settings.parallelThreads,
+          activeTransfers: [],
+          recentEvents: [],
+        };
+        const timeTag = new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        });
+        const nextEvents = logEvent
+          ? [`[${timeTag}] ${logEvent}`, ...base.recentEvents].slice(0, 5)
+          : base.recentEvents;
+        return {
+          ...base,
+          ...fields,
+          recentEvents: nextEvents,
+        };
       });
-      const nextEvents = logEvent
-        ? [`[${timeTag}] ${logEvent}`, ...base.recentEvents].slice(0, 5)
-        : base.recentEvents;
-      return {
-        ...base,
-        ...fields,
-        recentEvents: nextEvents,
-      };
-    });
-  }, []);
+    },
+    [settings.parallelThreads]
+  );
 
   // Execute approved on-device sync plans
   const runApprovedSync = useCallback(
@@ -564,6 +584,8 @@ export default function App() {
           statusMessage: planningErrors.length > 0 ? 'Completed with errors' : 'Ready',
           recentChanges: summary,
           activeSessionId: null,
+          resumablePairIds: [],
+          interruptedByNetwork: false,
         };
         setStatus(finalStatus);
         void saveStatus(finalStatus);
@@ -582,8 +604,14 @@ export default function App() {
         }
       } catch (err) {
         const isPaused = (err as Error)?.name === 'AbortError';
+        const rawErrMsg = err instanceof Error ? err.message : 'Sync interrupted';
+        const isNetworkDrop =
+          !isPaused &&
+          (!navigator.onLine ||
+            /network|failed to fetch|offline|timeout|load failed|connection/i.test(rawErrMsg));
         const endIso = new Date().toISOString();
         const durationSec = Math.max(1, Math.round((Date.now() - startMs) / 1000));
+        const resumableIds = contexts.map((c) => c.pair.id);
 
         const abortLog: SyncLogEntry = {
           id: `log-abort-${Date.now()}`,
@@ -591,32 +619,43 @@ export default function App() {
           kind: 'session_end',
           title: isPaused ? 'Sync paused' : 'Sync interrupted',
           subtitle: isPaused
-            ? 'Paused by user — active byte-offset checkpoints saved for resume'
-            : err instanceof Error
-              ? err.message
-              : 'Sync failed',
+            ? 'Paused by user — completed files and byte-offset checkpoints saved for resume'
+            : `${rawErrMsg} — progress saved for resume`,
           timestamp: endIso,
           severity: isPaused ? 'warning' : 'error',
         };
         setLogs((prev) => [abortLog, ...prev]);
         void appendLogEntries([abortLog]);
 
-        const nextStatus: SyncStatusState = {
-          ...status,
-          engineState: isPaused ? 'paused' : 'error',
-          lastSyncEndedAt: endIso,
-          lastDurationSeconds: durationSec,
-          statusMessage: isPaused ? 'Paused' : 'Error',
-          activeSessionId: null,
-        };
-        setStatus(nextStatus);
-        void saveStatus(nextStatus);
+        setStatus((prev) => {
+          const nextStatus: SyncStatusState = {
+            ...prev,
+            engineState: isPaused ? 'paused' : 'error',
+            lastSyncEndedAt: endIso,
+            lastDurationSeconds: durationSec,
+            statusMessage: isPaused
+              ? 'Paused (ready to resume)'
+              : isNetworkDrop
+                ? 'Network interrupted (ready to resume)'
+                : 'Interrupted (ready to resume)',
+            activeSessionId: null,
+            resumablePairIds: resumableIds,
+            interruptedByNetwork: isNetworkDrop,
+          };
+          void saveStatus(nextStatus);
+          return nextStatus;
+        });
+
+        // Hydrate incrementally persisted manifest entries so completed files are immediately recognized on resume
+        hydrateDatabase()
+          .then((hydratedAfter) => setManifest(hydratedAfter.manifest))
+          .catch(() => {});
       } finally {
         abortControllerRef.current = null;
         setLiveProgress(null);
       }
     },
-    [applyLivePatch, checkpoints, settings, status]
+    [applyLivePatch, checkpoints, settings]
   );
 
   // Trigger sync for all enabled pairs or one specific pair
@@ -638,6 +677,46 @@ export default function App() {
         );
         setActiveTab('folders');
         return;
+      }
+
+      // Seamless 1-tap Google Drive session refresh if a page reload / GitHub update cleared the in-memory token
+      let effectiveAccounts = accounts;
+      const neededGoogleAccountIds = new Set(pairsToSync.map((p) => p.accountId));
+      const staleGoogleAcc = accounts.find(
+        (acc) =>
+          neededGoogleAccountIds.has(acc.id) &&
+          acc.provider === 'google_drive' &&
+          !getAccessToken(acc.email)
+      );
+
+      if (staleGoogleAcc) {
+        setAuthError(null);
+        setIsSigningIn(true);
+        showToast(
+          'info',
+          `Refreshing Google Drive session for ${staleGoogleAcc.email}...`
+        );
+        try {
+          const result = await googleSignIn(false, staleGoogleAcc.email);
+          if (!result) {
+            // Redirect initiated; browser will navigate away and return with token.
+            return;
+          }
+          await finalizeGoogleConnection(result.user, result.accessToken);
+          effectiveAccounts = accounts.map((a) =>
+            a.id === staleGoogleAcc.id ||
+            a.email.toLowerCase() === (result.user.email || '').toLowerCase()
+              ? { ...a, isConnected: true }
+              : a
+          );
+        } catch (err) {
+          const message = formatAuthError(err);
+          setAuthError(message);
+          showToast('error', message);
+          return;
+        } finally {
+          setIsSigningIn(false);
+        }
       }
 
       const scanController = new AbortController();
@@ -664,6 +743,8 @@ export default function App() {
         skippedCount: 0,
         currentFileBytes: 0,
         currentFileTotalBytes: 0,
+        parallelConcurrency: settings.parallelThreads,
+        activeTransfers: [],
         recentEvents: [],
       });
 
@@ -671,12 +752,13 @@ export default function App() {
         ...prev,
         engineState: 'syncing',
         statusMessage: `Scanning "${pairsToSync[0].name}"...`,
+        interruptedByNetwork: false,
       }));
 
       try {
         const { contexts, errors } = await buildSyncPlans({
           pairs: pairsToSync,
-          accounts,
+          accounts: effectiveAccounts,
           manifest,
           settings,
           signal: scanController.signal,
@@ -691,11 +773,16 @@ export default function App() {
           }));
           setLogs((prev) => [...stampedErrors, ...prev]);
           void appendLogEntries(stampedErrors);
-          setStatus((prev) => ({
-            ...prev,
-            engineState: 'error',
-            statusMessage: 'Action needed',
-          }));
+          setStatus((prev) => {
+            const nextStatus: SyncStatusState = {
+              ...prev,
+              engineState: 'error',
+              statusMessage: 'Action needed',
+              resumablePairIds: pairsToSync.map((p) => p.id),
+            };
+            void saveStatus(nextStatus);
+            return nextStatus;
+          });
           setLiveProgress(null);
           abortControllerRef.current = null;
           showToast('error', errors[0].subtitle || 'Could not start sync.');
@@ -748,29 +835,64 @@ export default function App() {
         await runApprovedSync(contexts, errors);
       } catch (err) {
         const isPaused = (err as Error)?.name === 'AbortError';
+        const rawErrMsg = err instanceof Error ? err.message : 'Unable to start sync.';
+        const isNetworkDrop =
+          !isPaused &&
+          (!navigator.onLine ||
+            /network|failed to fetch|offline|timeout|load failed|connection/i.test(rawErrMsg));
         setLiveProgress(null);
         abortControllerRef.current = null;
-        setStatus((prev) => ({
-          ...prev,
-          engineState: isPaused ? 'paused' : 'error',
-          statusMessage: isPaused ? 'Paused' : 'Error',
-        }));
+        setStatus((prev) => {
+          const nextStatus: SyncStatusState = {
+            ...prev,
+            engineState: isPaused ? 'paused' : 'error',
+            statusMessage: isPaused ? 'Paused (ready to resume)' : 'Error',
+            resumablePairIds: pairsToSync.map((p) => p.id),
+            interruptedByNetwork: isNetworkDrop,
+          };
+          void saveStatus(nextStatus);
+          return nextStatus;
+        });
         showToast(
           isPaused ? 'info' : 'error',
           isPaused
-            ? 'Scan paused.'
-            : err instanceof Error
-              ? err.message
-              : 'Unable to start sync.'
+            ? 'Scan paused. Tap Resume sync anytime to continue.'
+            : rawErrMsg
         );
       }
     },
-    [accounts, applyLivePatch, manifest, pairs, runApprovedSync, settings, showToast, status.engineState]
+    [
+      accounts,
+      applyLivePatch,
+      finalizeGoogleConnection,
+      manifest,
+      pairs,
+      runApprovedSync,
+      settings,
+      showToast,
+      status.engineState,
+    ]
   );
 
   const handlePauseSync = useCallback(() => {
     abortControllerRef.current?.abort();
   }, []);
+
+  const handleResumeSync = useCallback(() => {
+    const savedIds = status.resumablePairIds ?? [];
+    const checkpointIds = Array.from(new Set(checkpoints.map((c) => c.pairId)));
+    const idsToResume = savedIds.length > 0 ? savedIds : checkpointIds;
+    const targetPairs =
+      idsToResume.length > 0
+        ? pairs.filter((p) => idsToResume.includes(p.id))
+        : pairs.filter((p) => p.enabled);
+
+    if (targetPairs.length === 0) {
+      void handleTriggerSync();
+      return;
+    }
+    void handleTriggerSync(targetPairs);
+  }, [checkpoints, handleTriggerSync, pairs, status.resumablePairIds]);
 
   const handleResumeCheckpoint = useCallback(
     (ckpt: TransferCheckpoint) => {
@@ -788,6 +910,47 @@ export default function App() {
     void deleteCheckpoint(transferId);
     setCheckpoints((prev) => prev.filter((c) => c.transferId !== transferId));
   }, []);
+
+  // Automatically resume sync when device network returns after a mid-sync network drop
+  useEffect(() => {
+    if (
+      !hydrated ||
+      !status.interruptedByNetwork ||
+      status.engineState === 'syncing' ||
+      !(status.resumablePairIds && status.resumablePairIds.length > 0)
+    ) {
+      return;
+    }
+
+    const handleOnline = () => {
+      const targetPairs = pairs.filter((p) => status.resumablePairIds?.includes(p.id));
+      if (targetPairs.length === 0) return;
+
+      const allTokensReady = targetPairs.every((p) => {
+        const acc = accounts.find((a) => a.id === p.accountId);
+        return !acc || acc.provider !== 'google_drive' || Boolean(getAccessToken(acc.email));
+      });
+
+      if (allTokensReady) {
+        showToast('info', 'Connection restored — resuming sync automatically from saved checkpoints.');
+        void handleTriggerSync(targetPairs);
+      } else {
+        showToast('info', 'Connection restored — tap Resume sync to continue from saved checkpoints.');
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [
+    accounts,
+    handleTriggerSync,
+    hydrated,
+    pairs,
+    showToast,
+    status.engineState,
+    status.interruptedByNetwork,
+    status.resumablePairIds,
+  ]);
 
   // Periodic Autosync scheduler while app is open
   useEffect(() => {
@@ -1326,6 +1489,7 @@ export default function App() {
             onJumpToHistory={() => setActiveTab('history')}
             onGoogleSignIn={handleGoogleSignIn}
             onGoogleRedirectSignIn={handleGoogleRedirectSignIn}
+            onResumeSync={handleResumeSync}
             onResumeCheckpoint={handleResumeCheckpoint}
             onPauseSync={handlePauseSync}
             onDiscardCheckpoint={handleDiscardCheckpoint}

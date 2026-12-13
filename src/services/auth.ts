@@ -29,13 +29,15 @@ export function isStandalonePWA(): boolean {
   );
 }
 
-function buildProvider(forceAccountSelect = false): GoogleAuthProvider {
+function buildProvider(forceAccountSelect = false, loginHint?: string): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
   for (const scope of SCOPES) {
     provider.addScope(scope);
   }
   if (forceAccountSelect) {
     provider.setCustomParameters({ prompt: 'select_account' });
+  } else if (loginHint) {
+    provider.setCustomParameters({ login_hint: loginHint });
   }
   return provider;
 }
@@ -126,10 +128,13 @@ export async function completeRedirectSignIn(): Promise<{
  * Starts full-page redirect sign-in. Recommended fallback inside installed
  * standalone mobile PWAs when Custom Tab popups drop window.opener.
  */
-export async function googleSignInWithRedirect(forceAccountSelect = false): Promise<void> {
+export async function googleSignInWithRedirect(
+  forceAccountSelect = false,
+  loginHint?: string
+): Promise<void> {
   isSigningIn = true;
   try {
-    const provider = buildProvider(forceAccountSelect);
+    const provider = buildProvider(forceAccountSelect, loginHint);
     await signInWithRedirect(auth, provider);
   } finally {
     isSigningIn = false;
@@ -142,11 +147,12 @@ export async function googleSignInWithRedirect(forceAccountSelect = false): Prom
  * Returns null only when a redirect navigation has been initiated.
  */
 export async function googleSignIn(
-  forceAccountSelect = false
+  forceAccountSelect = false,
+  loginHint?: string
 ): Promise<{ user: User; accessToken: string } | null> {
   try {
     isSigningIn = true;
-    const provider = buildProvider(forceAccountSelect);
+    const provider = buildProvider(forceAccountSelect, loginHint);
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
@@ -165,7 +171,7 @@ export async function googleSignIn(
       code === 'auth/popup-blocked' ||
       code === 'auth/operation-not-supported-in-this-environment'
     ) {
-      const provider = buildProvider(forceAccountSelect);
+      const provider = buildProvider(forceAccountSelect, loginHint);
       await signInWithRedirect(auth, provider);
       return null;
     }
@@ -173,6 +179,10 @@ export async function googleSignIn(
   } finally {
     isSigningIn = false;
   }
+}
+
+export function getSignedInFirebaseEmail(): string | null {
+  return auth.currentUser?.email ?? null;
 }
 
 export function getAccessToken(email?: string): string | null {

@@ -149,16 +149,65 @@ export const LiveSyncPanel: React.FC<LiveSyncPanelProps> = ({ progress, onPause 
           )}
         </div>
 
-        {/* Active file chunk transfer sub-bar */}
-        {progress.phase === 'transferring' && progress.currentFileName && filePct !== null && (
-          <div className="pt-1 text-xs text-[#345938] dark:text-[#A5C9A8] flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums">
-            <span className="truncate max-w-full sm:max-w-[65%]">
-              File: {progress.currentFileName}
-            </span>
-            <span>
-              {formatBytes(progress.currentFileBytes)} / {formatBytes(progress.currentFileTotalBytes)} ({filePct}%)
-            </span>
+        {/* Active parallel upload / download progress bars */}
+        {progress.phase === 'transferring' && progress.activeTransfers.length > 0 ? (
+          <div className="pt-2 space-y-2">
+            <div className="flex items-center justify-between text-[11px] font-medium text-[#345938] dark:text-[#9FC6A3]">
+              <span>
+                {progress.activeTransfers.length > 1
+                  ? `${progress.activeTransfers.length} parallel uploads active`
+                  : progress.activeTransfers[0].direction === 'upload'
+                    ? 'Active upload'
+                    : 'Active download'}
+              </span>
+              <span className="font-mono tabular-nums">
+                Up to {progress.parallelConcurrency}x parallel · Checkpointed
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              {progress.activeTransfers.map((xfer) => {
+                const xPct =
+                  xfer.totalBytes > 0
+                    ? Math.min(100, Math.round((xfer.bytesTransferred / xfer.totalBytes) * 100))
+                    : 100;
+                return (
+                  <div
+                    key={xfer.id}
+                    className="rounded-lg bg-white/75 border border-[#D4E8D6] px-3 py-2 dark:bg-[#111A13]/75 dark:border-[#244028]"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs font-mono tabular-nums">
+                      <span className="truncate text-[#18231A] dark:text-[#E6EFE7]">
+                        {xfer.resumed ? '[Resumed] ' : ''}
+                        {xfer.fileName}
+                      </span>
+                      <span className="shrink-0 text-[#345938] dark:text-[#A5C9A8]">
+                        {formatBytes(xfer.bytesTransferred)} / {formatBytes(xfer.totalBytes)} ({xPct}%)
+                      </span>
+                    </div>
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#DCEAD9] dark:bg-[#223B26]">
+                      <div
+                        className="h-full rounded-full bg-[#2E7D32] dark:bg-[#4CAF50] transition-[width] duration-200"
+                        style={{ width: `${Math.max(2, xPct)}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
+        ) : (
+          progress.phase === 'transferring' &&
+          progress.currentFileName &&
+          filePct !== null && (
+            <div className="pt-1 text-xs text-[#345938] dark:text-[#A5C9A8] flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums">
+              <span className="truncate max-w-full sm:max-w-[65%]">
+                File: {progress.currentFileName}
+              </span>
+              <span>
+                {formatBytes(progress.currentFileBytes)} / {formatBytes(progress.currentFileTotalBytes)} ({filePct}%)
+              </span>
+            </div>
+          )
         )}
       </div>
 

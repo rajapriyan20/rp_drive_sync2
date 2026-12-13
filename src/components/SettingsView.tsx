@@ -56,8 +56,8 @@ interface SettingsViewProps {
   onClearAuthError: () => void;
   onBack: () => void;
   onUpdateSettings: (next: AppSettings) => void;
-  onGoogleSignIn: (forceSelect?: boolean) => void;
-  onGoogleRedirectSignIn: (forceSelect?: boolean) => void;
+  onGoogleSignIn: (forceSelect?: boolean, loginHint?: string) => void;
+  onGoogleRedirectSignIn: (forceSelect?: boolean, loginHint?: string) => void;
   onAddWebdavAccount: (url: string, username: string, displayName: string) => void;
   onRemoveAccount: (account: CloudAccount) => void;
   onExportConfig: (passphrase?: string) => void;
@@ -588,7 +588,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   htmlFor="setting-threads"
                   className="block text-xs font-semibold text-[#3B4B3E] dark:text-[#B5C6B8]"
                 >
-                  Parallel transfer streams
+                  Parallel upload streams
                 </label>
                 <select
                   id="setting-threads"
@@ -603,10 +603,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 >
                   {[1, 2, 3, 4, 6].map((n) => (
                     <option key={n} value={n}>
-                      {n} concurrent {n === 1 ? 'stream' : 'streams'}
+                      {n} concurrent upload {n === 1 ? 'stream' : 'streams'}
                     </option>
                   ))}
                 </select>
+                <p className="mt-1 text-[11px] text-[#546457] dark:text-[#9AA99D]">
+                  Uploads run in parallel for faster speed; downloads remain sequential.
+                </p>
               </div>
 
               <div>

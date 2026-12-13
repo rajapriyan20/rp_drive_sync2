@@ -23,16 +23,33 @@ export interface DriveFolderItem {
   modifiedTime?: string;
 }
 
+async function isRetryableDriveError(res: Response): Promise<boolean> {
+  if (res.status === 408 || res.status === 429 || (res.status >= 500 && res.status < 600)) {
+    return true;
+  }
+  if (res.status === 403) {
+    try {
+      const text = await res.clone().text();
+      if (/rateLimitExceeded|userRateLimitExceeded|quotaExceeded/i.test(text)) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 async function fetchWithRetry(
   url: string,
   init: RequestInit,
-  maxAttempts = 4
+  maxAttempts = 5
 ): Promise<Response> {
   let attempt = 0;
   while (true) {
     try {
       const res = await fetch(url, init);
-      if (res.status === 429 || (res.status >= 500 && res.status < 600)) {
+      if (await isRetryableDriveError(res)) {
         if (attempt >= maxAttempts - 1) return res;
         const delay = computeBackoffDelayMs(attempt);
         await new Promise((r) => setTimeout(r, delay));
@@ -217,7 +234,8 @@ export async function ensureDriveFolderPath(
   accessToken: string,
   rootFolderId: string,
   dirRelativePath: string,
-  folderIdMap: Map<string, string>
+  folderIdMap: Map<string, string>,
+  inFlightFolders?: Map<string, Promise<string>>
 ): Promise<string> {
   const clean = dirRelativePath.replace(/^\/+|\/+$/g, '');
   if (!clean) return rootFolderId;
@@ -233,9 +251,22 @@ export async function ensureDriveFolderPath(
       parentId = folderIdMap.get(currentPath)!;
       continue;
     }
-    const created = await createDriveFolder(accessToken, segment, parentId);
-    folderIdMap.set(currentPath, created.id);
-    parentId = created.id;
+    const lockKey = `${rootFolderId}::${currentPath}`;
+    const existingPromise = inFlightFolders?.get(lockKey);
+    if (existingPromise) {
+      parentId = await existingPromise;
+      continue;
+    }
+    const createPromise = createDriveFolder(accessToken, segment, parentId)
+      .then((created) => {
+        folderIdMap.set(currentPath, created.id);
+        return created.id;
+      })
+      .finally(() => {
+        inFlightFolders?.delete(lockKey);
+      });
+    inFlightFolders?.set(lockKey, createPromise);
+    parentId = await createPromise;
   }
 
   return parentId;
@@ -358,21 +389,57 @@ export async function resumableUploadFile(
     };
   }
 
-  // Step 3: Upload aligned chunks with checkpointing after every acknowledged chunk
+  // Step 3: Upload aligned chunks with checkpointing & mid-chunk 308 resume recovery
+  let consecutiveChunkRecoveries = 0;
   while (offset < file.size) {
     if (signal?.aborted) throw new DOMException('Upload paused', 'AbortError');
     const slicePlan = computeNextChunkSlice(offset, file.size, chunkSizeBytes);
     const chunkBlob = file.slice(slicePlan.start, slicePlan.endExclusive);
 
-    const chunkRes = await fetchWithRetry(sessionUri, {
-      method: 'PUT',
-      headers: {
-        'Content-Range': slicePlan.contentRangeHeader,
-        'Content-Type': file.type || 'application/octet-stream',
-      },
-      body: chunkBlob,
-      signal,
-    });
+    let chunkRes: Response;
+    try {
+      chunkRes = await fetchWithRetry(sessionUri, {
+        method: 'PUT',
+        headers: {
+          'Content-Range': slicePlan.contentRangeHeader,
+          'Content-Type': file.type || 'application/octet-stream',
+        },
+        body: chunkBlob,
+        signal,
+      });
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
+      // Mid-chunk network drop: probe Google Drive for last committed byte before failing
+      if (consecutiveChunkRecoveries < 3) {
+        consecutiveChunkRecoveries++;
+        await new Promise((r) => setTimeout(r, computeBackoffDelayMs(consecutiveChunkRecoveries)));
+        try {
+          const probeRes = await fetch(sessionUri, {
+            method: 'PUT',
+            headers: { 'Content-Range': `bytes */${file.size}` },
+            signal,
+          });
+          if (probeRes.status === 200 || probeRes.status === 201) {
+            const done = await probeRes.json();
+            onProgress?.(file.size, file.size, sessionUri);
+            return {
+              id: done.id,
+              size: Number(done.size || file.size),
+              modifiedTime: done.modifiedTime ? Date.parse(done.modifiedTime) : Date.now(),
+              md5Checksum: done.md5Checksum,
+            };
+          }
+          if (probeRes.status === 308) {
+            offset = parseDriveResumeRange(probeRes.headers.get('Range'));
+            onProgress?.(offset, file.size, sessionUri);
+            continue;
+          }
+        } catch (probeErr) {
+          if ((probeErr as Error)?.name === 'AbortError') throw probeErr;
+        }
+      }
+      throw err;
+    }
 
     if (chunkRes.status === 200 || chunkRes.status === 201) {
       const done = await chunkRes.json();
@@ -386,6 +453,7 @@ export async function resumableUploadFile(
     }
 
     if (chunkRes.status === 308) {
+      consecutiveChunkRecoveries = 0;
       const ackedOffset = parseDriveResumeRange(chunkRes.headers.get('Range'));
       offset = ackedOffset > offset ? ackedOffset : slicePlan.endExclusive;
       onProgress?.(offset, file.size, sessionUri);

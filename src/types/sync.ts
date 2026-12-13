@@ -136,6 +136,8 @@ export interface SyncStatusState {
   statusMessage: string;
   recentChanges: RecentChangesSummary;
   activeSessionId: string | null;
+  resumablePairIds?: string[];
+  interruptedByNetwork?: boolean;
 }
 
 export type LiveSyncPhase =
@@ -144,6 +146,15 @@ export type LiveSyncPhase =
   | 'verifying_checksums'
   | 'comparing'
   | 'transferring';
+
+export interface ActiveFileTransfer {
+  id: string;
+  fileName: string;
+  direction: 'upload' | 'download';
+  bytesTransferred: number;
+  totalBytes: number;
+  resumed?: boolean;
+}
 
 export interface LiveSyncProgress {
   phase: LiveSyncPhase;
@@ -165,6 +176,8 @@ export interface LiveSyncProgress {
   uploadedCount: number;
   downloadedCount: number;
   skippedCount: number;
+  parallelConcurrency: number;
+  activeTransfers: ActiveFileTransfer[];
   currentFileName?: string;
   currentFileBytes: number;
   currentFileTotalBytes: number;
