@@ -15,11 +15,13 @@ import {
   FolderPair,
   LiveSyncProgress,
   ManifestEntry,
+  SavedSyncQueue,
   SyncLogEntry,
   SyncStatusState,
   TransferCheckpoint,
 } from './types/sync';
 import { User } from 'firebase/auth';
+import { pruneCompletedQueueActions } from './engine/savedQueue';
 import {
   clearAccountToken,
   completeRedirectSignIn,
@@ -34,6 +36,7 @@ import {
   appendLogEntries,
   buildExportConfigJson,
   clearAllLogs,
+  clearSyncQueue,
   createCleanInitialStatus,
   deleteAccount,
   deleteCheckpoint,
@@ -45,6 +48,7 @@ import {
   saveFolderPair,
   saveSettings,
   saveStatus,
+  saveSyncQueue,
   wipeAllLocalData,
 } from './services/db';
 import { fetchDriveAbout } from './services/driveApi';
@@ -58,6 +62,7 @@ import {
 import {
   buildSyncPlans,
   executeSyncPlans,
+  hydrateContextsFromSavedQueue,
   LiveProgressPatch,
   PairExecutionContext,
   planHasDestructiveMutations,
@@ -69,6 +74,7 @@ import { SettingsSectionId, SettingsView } from './components/SettingsView';
 import { FolderPairModal } from './components/FolderPairModal';
 import { FolderFiltersModal } from './components/FolderFiltersModal';
 import { ConfirmActionModal, ConfirmModalConfig } from './components/ConfirmActionModal';
+import { ResumeSyncModal } from './components/ResumeSyncModal';
 import { PinLockScreen } from './components/PinLockScreen';
 import { LiveSyncCompactBanner } from './components/LiveSyncPanel';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
@@ -107,6 +113,7 @@ export default function App() {
   const [checkpoints, setCheckpoints] = useState<TransferCheckpoint[]>([]);
   const [logs, setLogs] = useState<SyncLogEntry[]>([]);
   const [manifest, setManifest] = useState<ManifestEntry[]>([]);
+  const [savedQueue, setSavedQueue] = useState<SavedSyncQueue | null>(null);
 
   const [isLocked, setIsLocked] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
@@ -122,6 +129,7 @@ export default function App() {
   const [editingPair, setEditingPair] = useState<FolderPair | null>(null);
   const [filtersModalPair, setFiltersModalPair] = useState<FolderPair | null>(null);
   const [confirmModal, setConfirmModal] = useState<ConfirmModalConfig | null>(null);
+  const [resumeModalQueue, setResumeModalQueue] = useState<SavedSyncQueue | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -131,8 +139,33 @@ export default function App() {
     hydrateDatabase()
       .then((data) => {
         if (!active) return;
+        const prunedQueue = data.savedQueue
+          ? pruneCompletedQueueActions(data.savedQueue, data.manifest)
+          : null;
+        if (data.savedQueue && !prunedQueue) {
+          void clearSyncQueue();
+        }
+        setSavedQueue(prunedQueue);
+
+        const nextStatus: SyncStatusState =
+          data.status.engineState === 'syncing' || prunedQueue
+            ? {
+                ...data.status,
+                engineState:
+                  data.status.engineState === 'syncing'
+                    ? 'paused'
+                    : data.status.engineState,
+                statusMessage:
+                  data.status.engineState === 'syncing'
+                    ? 'Paused (earlier scan saved)'
+                    : data.status.statusMessage,
+                resumablePairIds:
+                  prunedQueue?.pairs.map((p) => p.pairId) ?? data.status.resumablePairIds,
+              }
+            : data.status;
+
         setSettings(data.settings);
-        setStatus(data.status);
+        setStatus(nextStatus);
         setAccounts(
           data.accounts.map((acc) =>
             acc.provider === 'google_drive'
@@ -556,6 +589,9 @@ export default function App() {
             onSummaryUpdate: (partialSummary) => {
               setStatus((prev) => ({ ...prev, recentChanges: partialSummary }));
             },
+            onSavedQueueChange: (nextQueue) => {
+              setSavedQueue(nextQueue);
+            },
           },
         });
 
@@ -933,7 +969,193 @@ export default function App() {
     abortControllerRef.current?.abort();
   }, []);
 
+  // Immediately resume remaining queued items from the earlier saved scan without rescanning!
+  const handleContinueFromSavedQueue = useCallback(
+    async (queueToResume: SavedSyncQueue) => {
+      setResumeModalQueue(null);
+      if (status.engineState === 'syncing') return;
+
+      const pruned = pruneCompletedQueueActions(queueToResume, manifest);
+      if (!pruned) {
+        await clearSyncQueue();
+        setSavedQueue(null);
+        showToast('success', 'All files from your earlier scan are already synced!');
+        return;
+      }
+
+      const targetPairIds = new Set(pruned.pairs.map((p) => p.pairId));
+      const targetPairs = pairs.filter((p) => targetPairIds.has(p.id));
+      if (targetPairs.length === 0) {
+        await clearSyncQueue();
+        setSavedQueue(null);
+        showToast('info', 'The folder pairs from your earlier scan are no longer configured.');
+        return;
+      }
+
+      // 1. Pre-authorize local folder handles immediately while user tap activation is fresh
+      for (const pair of targetPairs) {
+        if (!pair.localHandleKey) continue;
+        const dirHandle = await getDirectoryHandle(pair.localHandleKey);
+        if (!dirHandle) continue;
+        const permStatus = await ensureDirectoryPermission(
+          dirHandle,
+          pair.syncMode === 'upload_only' ? 'read' : 'readwrite',
+          { allowPrompt: true }
+        );
+        if (permStatus === 'needs_user_activation') {
+          showToast(
+            'info',
+            `Tap Resume sync again to grant local folder access for "${pair.localPath}".`
+          );
+          return;
+        }
+        if (permStatus === 'denied') {
+          showToast('error', `Permission denied for local folder "${pair.localPath}".`);
+          return;
+        }
+      }
+
+      // 2. Refresh Google Drive token in 1 tap if cleared after a GitHub reload
+      let effectiveAccounts = accounts;
+      const neededGoogleAccountIds = new Set(targetPairs.map((p) => p.accountId));
+      const staleGoogleAcc = accounts.find(
+        (acc) =>
+          neededGoogleAccountIds.has(acc.id) &&
+          acc.provider === 'google_drive' &&
+          !getAccessToken(acc.email)
+      );
+
+      if (staleGoogleAcc) {
+        setAuthError(null);
+        setIsSigningIn(true);
+        showToast('info', `Refreshing Google Drive session for ${staleGoogleAcc.email}...`);
+        try {
+          const result = await googleSignIn(false, staleGoogleAcc.email);
+          if (!result) return;
+          await finalizeGoogleConnection(result.user, result.accessToken);
+          effectiveAccounts = accounts.map((a) =>
+            a.id === staleGoogleAcc.id ||
+            a.email.toLowerCase() === (result.user.email || '').toLowerCase()
+              ? { ...a, isConnected: true }
+              : a
+          );
+        } catch (err) {
+          const message = formatAuthError(err);
+          setAuthError(message);
+          showToast('error', message);
+          return;
+        } finally {
+          setIsSigningIn(false);
+        }
+      }
+
+      const { contexts, errors, prunedQueue } = await hydrateContextsFromSavedQueue({
+        queue: pruned,
+        pairs,
+        accounts: effectiveAccounts,
+        manifest,
+        allowPermissionPrompt: true,
+      });
+
+      if (!prunedQueue) {
+        await clearSyncQueue();
+        setSavedQueue(null);
+        showToast('success', 'All files from your earlier scan are already synced!');
+        return;
+      }
+
+      if (contexts.length === 0 && errors.length > 0) {
+        const stampedErrors = errors.map((e) => ({
+          ...e,
+          sessionId: `resume-${Date.now()}`,
+        }));
+        setLogs((prev) => [...stampedErrors, ...prev]);
+        void appendLogEntries(stampedErrors);
+        showToast('error', errors[0].subtitle || 'Could not resume from saved scan.');
+        return;
+      }
+
+      // Respect the mandatory confirmation gate if destructive mutations remain
+      if (planHasDestructiveMutations(contexts)) {
+        const affectedItems: string[] = [];
+        let remoteDeletes = 0;
+        let localDeletes = 0;
+        let overwrites = 0;
+
+        for (const ctx of contexts) {
+          for (const a of ctx.plan.actions) {
+            if (a.type === 'delete_remote') {
+              remoteDeletes++;
+              affectedItems.push(`Delete in Drive: ${ctx.pair.remotePath}/${a.relativePath}`);
+            } else if (a.type === 'delete_local') {
+              localDeletes++;
+              affectedItems.push(`Delete locally: ${ctx.pair.localPath}/${a.relativePath}`);
+            } else if (a.type === 'upload_update' || a.type === 'download_update') {
+              overwrites++;
+              affectedItems.push(`Overwrite: ${a.relativePath}`);
+            }
+          }
+        }
+
+        setConfirmModal({
+          title: 'Confirm remaining file changes before resuming',
+          description: `Resuming will perform ${overwrites} overwrite(s), ${remoteDeletes} Google Drive deletion(s), and ${localDeletes} local deletion(s). Review affected items below before continuing.`,
+          items: affectedItems,
+          confirmLabel: 'Confirm & resume',
+          tone: remoteDeletes > 0 || localDeletes > 0 ? 'danger' : 'primary',
+          requirePin:
+            settings.security.pinEnabled && settings.security.requirePinForDestructive,
+          pinRecord: settings.security.pinRecord,
+          onConfirm: () => {
+            setConfirmModal(null);
+            void runApprovedSync(contexts, errors);
+          },
+        });
+        return;
+      }
+
+      showToast('info', 'Continuing directly from earlier scan — skipping full folder scan.');
+      await runApprovedSync(contexts, errors);
+    },
+    [
+      accounts,
+      finalizeGoogleConnection,
+      manifest,
+      pairs,
+      runApprovedSync,
+      settings.security.pinEnabled,
+      settings.security.pinRecord,
+      settings.security.requirePinForDestructive,
+      showToast,
+      status.engineState,
+    ]
+  );
+
+  const handleRescanAndSync = useCallback(
+    async (queueToClear?: SavedSyncQueue | null) => {
+      setResumeModalQueue(null);
+      await clearSyncQueue();
+      setSavedQueue(null);
+
+      const savedIds =
+        queueToClear?.pairs.map((p) => p.pairId) ?? status.resumablePairIds ?? [];
+      const targetPairs =
+        savedIds.length > 0
+          ? pairs.filter((p) => savedIds.includes(p.id))
+          : pairs.filter((p) => p.enabled);
+
+      void handleTriggerSync(targetPairs.length > 0 ? targetPairs : undefined);
+    },
+    [handleTriggerSync, pairs, status.resumablePairIds]
+  );
+
   const handleResumeSync = useCallback(() => {
+    const pruned = savedQueue ? pruneCompletedQueueActions(savedQueue, manifest) : null;
+    if (pruned) {
+      setResumeModalQueue(pruned);
+      return;
+    }
+
     const savedIds = status.resumablePairIds ?? [];
     const checkpointIds = Array.from(new Set(checkpoints.map((c) => c.pairId)));
     const idsToResume = savedIds.length > 0 ? savedIds : checkpointIds;
@@ -947,10 +1169,19 @@ export default function App() {
       return;
     }
     void handleTriggerSync(targetPairs);
-  }, [checkpoints, handleTriggerSync, pairs, status.resumablePairIds]);
+  }, [checkpoints, handleTriggerSync, manifest, pairs, savedQueue, status.resumablePairIds]);
 
   const handleResumeCheckpoint = useCallback(
     (ckpt: TransferCheckpoint) => {
+      const pruned = savedQueue ? pruneCompletedQueueActions(savedQueue, manifest) : null;
+      if (pruned && pruned.pairs.some((p) => p.pairId === ckpt.pairId)) {
+        setResumeModalQueue({
+          ...pruned,
+          pairs: pruned.pairs.filter((p) => p.pairId === ckpt.pairId),
+        });
+        return;
+      }
+
       const targetPair = pairs.find((p) => p.id === ckpt.pairId);
       if (!targetPair) {
         showToast('error', 'The folder pair for this transfer was removed.');
@@ -958,7 +1189,7 @@ export default function App() {
       }
       void handleTriggerSync([targetPair]);
     },
-    [handleTriggerSync, pairs, showToast]
+    [handleTriggerSync, manifest, pairs, savedQueue, showToast]
   );
 
   const handleDiscardCheckpoint = useCallback((transferId: string) => {
@@ -1142,6 +1373,17 @@ export default function App() {
           clearMobileFolderFiles(pair.id);
           void deleteFolderPair(pair.id);
           setPairs((prev) => prev.filter((p) => p.id !== pair.id));
+          setSavedQueue((prev) => {
+            if (!prev) return null;
+            const remainingPairs = prev.pairs.filter((p) => p.pairId !== pair.id);
+            if (remainingPairs.length === 0) {
+              void clearSyncQueue();
+              return null;
+            }
+            const nextQueue = { ...prev, pairs: remainingPairs };
+            void saveSyncQueue(nextQueue);
+            return nextQueue;
+          });
           showToast('info', `Deleted folder pair "${pair.name}".`);
         },
       });
@@ -1257,6 +1499,8 @@ export default function App() {
         setCheckpoints([]);
         setLogs([]);
         setManifest([]);
+        setSavedQueue(null);
+        setResumeModalQueue(null);
         setShowSettings(false);
         setActiveTab('status');
         showToast('info', 'All local vault data and session tokens have been wiped.');
@@ -1342,6 +1586,8 @@ export default function App() {
               onClick={() => {
                 if (isSyncing) {
                   handlePauseSync();
+                } else if (savedQueue) {
+                  handleResumeSync();
                 } else {
                   void handleTriggerSync();
                 }
@@ -1534,6 +1780,7 @@ export default function App() {
           <StatusView
             status={status}
             liveProgress={liveProgress}
+            savedQueue={savedQueue}
             settings={settings}
             accounts={accounts}
             checkpoints={checkpoints}
@@ -1594,6 +1841,8 @@ export default function App() {
           onClick={() => {
             if (isSyncing) {
               handlePauseSync();
+            } else if (savedQueue) {
+              handleResumeSync();
             } else {
               void handleTriggerSync();
             }
@@ -1641,6 +1890,18 @@ export default function App() {
       <ConfirmActionModal
         config={confirmModal}
         onCancel={() => setConfirmModal(null)}
+      />
+
+      <ResumeSyncModal
+        savedQueue={resumeModalQueue}
+        isOpen={Boolean(resumeModalQueue)}
+        onContinueWithoutScan={() => {
+          if (resumeModalQueue) {
+            void handleContinueFromSavedQueue(resumeModalQueue);
+          }
+        }}
+        onScanAgain={() => void handleRescanAndSync(resumeModalQueue)}
+        onClose={() => setResumeModalQueue(null)}
       />
     </div>
   );

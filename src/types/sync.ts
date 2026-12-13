@@ -272,6 +272,22 @@ export interface PendingMutationPlan {
   skippedCount: number;
 }
 
+export interface SavedPairQueue {
+  pairId: string;
+  pairName: string;
+  remoteFolderId: string;
+  folderIdEntries: Array<[string, string]>;
+  remainingActions: ReconcileAction[];
+  scannedLocalCount: number;
+  scannedRemoteCount: number;
+}
+
+export interface SavedSyncQueue {
+  createdAt: string;
+  updatedAt: string;
+  pairs: SavedPairQueue[];
+}
+
 export const SYNC_MODE_LABELS: Record<SyncMode, string> = {
   two_way: 'Two-way',
   upload_only: 'Upload only',

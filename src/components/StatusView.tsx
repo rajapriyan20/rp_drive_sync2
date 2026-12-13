@@ -15,10 +15,12 @@ import {
   formatDuration,
   formatFriendlyTimestamp,
 } from '../engine/chunking';
+import { summarizeSavedQueue } from '../engine/savedQueue';
 import {
   AppSettings,
   CloudAccount,
   LiveSyncProgress,
+  SavedSyncQueue,
   SyncStatusState,
   TransferCheckpoint,
 } from '../types/sync';
@@ -30,6 +32,7 @@ import { PWAInstallButton } from './PWAInstallButton';
 interface StatusViewProps {
   status: SyncStatusState;
   liveProgress: LiveSyncProgress | null;
+  savedQueue: SavedSyncQueue | null;
   settings: AppSettings;
   accounts: CloudAccount[];
   checkpoints: TransferCheckpoint[];
@@ -50,6 +53,7 @@ interface StatusViewProps {
 export const StatusView: React.FC<StatusViewProps> = ({
   status,
   liveProgress,
+  savedQueue,
   settings,
   accounts,
   checkpoints,
@@ -68,9 +72,11 @@ export const StatusView: React.FC<StatusViewProps> = ({
 }) => {
   const standalonePwa = isStandalonePWA();
   const hasAnyGoogleAccount = accounts.some((a) => a.provider === 'google_drive');
+  const savedQueueSummary = savedQueue ? summarizeSavedQueue(savedQueue) : null;
   const hasResumableSync =
     !liveProgress &&
     (status.engineState === 'paused' ||
+      Boolean(savedQueueSummary && savedQueueSummary.totalRemaining > 0) ||
       (status.resumablePairIds && status.resumablePairIds.length > 0));
 
   const engineLabel =
@@ -111,7 +117,9 @@ export const StatusView: React.FC<StatusViewProps> = ({
                   : 'Previous sync interrupted — ready to resume'}
             </h2>
             <p className="text-xs leading-relaxed text-[#7A5408] dark:text-[#E5C97B]">
-              Every completed file and active byte-offset checkpoint is saved in your encrypted local vault. Resuming picks up right where it stopped without re-uploading finished files.
+              {savedQueueSummary && savedQueueSummary.totalRemaining > 0
+                ? `Earlier scan remembered (${savedQueueSummary.totalRemaining.toLocaleString()} ${savedQueueSummary.totalRemaining === 1 ? 'item' : 'items'} remaining). Tap Resume sync to continue immediately without re-scanning or start a fresh scan.`
+                : 'Every completed file and active byte-offset checkpoint is saved in your encrypted local vault. Resuming picks up right where it stopped without re-uploading finished files.'}
             </p>
           </div>
           <button

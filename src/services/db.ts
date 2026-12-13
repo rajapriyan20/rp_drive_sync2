@@ -6,6 +6,7 @@ import {
   DEFAULT_FOLDER_FILTERS,
   FolderPair,
   ManifestEntry,
+  SavedSyncQueue,
   SyncLogEntry,
   SyncStatusState,
   TransferCheckpoint,
@@ -194,6 +195,7 @@ export interface HydratedStore {
   checkpoints: TransferCheckpoint[];
   logs: SyncLogEntry[];
   manifest: ManifestEntry[];
+  savedQueue: SavedSyncQueue | null;
 }
 
 export async function hydrateDatabase(): Promise<HydratedStore> {
@@ -203,6 +205,7 @@ export async function hydrateDatabase(): Promise<HydratedStore> {
   const [
     rawSettings,
     rawStatus,
+    rawSavedQueue,
     rawAccounts,
     rawPairs,
     rawCheckpoints,
@@ -212,6 +215,7 @@ export async function hydrateDatabase(): Promise<HydratedStore> {
   ] = await Promise.all([
     db.get('kv', 'settings'),
     db.get('kv', 'status'),
+    db.get('kv', 'saved-sync-queue'),
     db.getAll('accounts'),
     db.getAll('pairs'),
     db.getAll('checkpoints'),
@@ -222,6 +226,7 @@ export async function hydrateDatabase(): Promise<HydratedStore> {
 
   const unpackedSettings = await unpackRecord<Partial<AppSettings>>(rawSettings, key);
   const unpackedStatus = await unpackRecord<SyncStatusState>(rawStatus, key);
+  const unpackedSavedQueue = await unpackRecord<SavedSyncQueue>(rawSavedQueue, key);
 
   let accounts = (
     await Promise.all(rawAccounts.map((r) => unpackRecord<CloudAccount>(r, key)))
@@ -300,6 +305,7 @@ export async function hydrateDatabase(): Promise<HydratedStore> {
     checkpoints,
     logs,
     manifest,
+    savedQueue: unpackedSavedQueue && unpackedSavedQueue.pairs?.length ? unpackedSavedQueue : null,
   };
 }
 
@@ -315,6 +321,18 @@ export async function saveStatus(status: SyncStatusState): Promise<void> {
   const key = await getDeviceMasterKey();
   const envelope = await encryptJsonWithKey(key, status);
   await db.put('kv', envelope, 'status');
+}
+
+export async function saveSyncQueue(queue: SavedSyncQueue): Promise<void> {
+  const db = await getDb();
+  const key = await getDeviceMasterKey();
+  const envelope = await encryptJsonWithKey(key, queue);
+  await db.put('kv', envelope, 'saved-sync-queue');
+}
+
+export async function clearSyncQueue(): Promise<void> {
+  const db = await getDb();
+  await db.delete('kv', 'saved-sync-queue');
 }
 
 export async function saveAccount(account: CloudAccount): Promise<void> {

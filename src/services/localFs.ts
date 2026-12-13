@@ -286,6 +286,15 @@ async function resolveParentDirectory(
   return { parent: current, fileName };
 }
 
+export async function readLocalFileByRelativePath(
+  rootHandle: FileSystemDirectoryHandle,
+  relativePath: string
+): Promise<File> {
+  const { parent, fileName } = await resolveParentDirectory(rootHandle, relativePath, false);
+  const fileHandle = await parent.getFileHandle(fileName, { create: false });
+  return fileHandle.getFile();
+}
+
 export async function openLocalFileWritable(
   rootHandle: FileSystemDirectoryHandle,
   relativePath: string,
