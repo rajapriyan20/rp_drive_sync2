@@ -290,14 +290,17 @@ export async function hydrateDatabase(): Promise<HydratedStore> {
   const cleanedCheckpoints: TransferCheckpoint[] = [];
 
   for (const ckpt of checkpoints) {
-    const isComplete = ckpt.totalBytes <= 0 || ckpt.bytesTransferred >= ckpt.totalBytes;
+    const isEmptyOrComplete =
+      ckpt.totalBytes <= 0 ||
+      ckpt.bytesTransferred <= 0 ||
+      ckpt.bytesTransferred >= ckpt.totalBytes;
     const manifestEntry = manifestByKey.get(`${ckpt.pairId}::${ckpt.relativePath}`);
     const alreadySynced = Boolean(
       manifestEntry &&
         (manifestEntry.localSize === ckpt.totalBytes ||
           manifestEntry.remoteSize === ckpt.totalBytes)
     );
-    if (isComplete || alreadySynced) {
+    if (isEmptyOrComplete || alreadySynced) {
       staleCheckpointIds.push(ckpt.transferId);
       continue;
     }

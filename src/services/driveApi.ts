@@ -23,6 +23,31 @@ export interface DriveFolderItem {
   modifiedTime?: string;
 }
 
+export class DriveAuthExpiredError extends Error {
+  readonly status = 401;
+  constructor(message = 'Google Drive session expired (401). Refresh your session to resume.') {
+    super(message);
+    this.name = 'DriveAuthExpiredError';
+  }
+}
+
+export function isDriveAuthExpiredError(err: unknown): err is DriveAuthExpiredError {
+  if (!err) return false;
+  if (err instanceof DriveAuthExpiredError) return true;
+  if (typeof err === 'object' && err !== null) {
+    if ('name' in err && (err as { name?: unknown }).name === 'DriveAuthExpiredError') {
+      return true;
+    }
+    if ('status' in err && Number((err as { status?: unknown }).status) === 401) {
+      return true;
+    }
+    if ('message' in err && /\(401\)|HTTP 401/.test(String((err as { message?: unknown }).message))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function isRetryableDriveError(res: Response): Promise<boolean> {
   if (res.status === 408 || res.status === 429 || (res.status >= 500 && res.status < 600)) {
     return true;
@@ -137,6 +162,9 @@ export async function createDriveFolder(
     }),
   });
   if (!res.ok) {
+    if (res.status === 401) {
+      throw new DriveAuthExpiredError(`Google Drive session expired while creating folder "${name}" (401)`);
+    }
     throw new Error(`Failed to create Drive folder "${name}" (${res.status})`);
   }
   return (await res.json()) as DriveFolderItem;
@@ -190,6 +218,9 @@ export async function listDriveFilesRecursive(
         }
       );
       if (!res.ok) {
+        if (res.status === 401) {
+          throw new DriveAuthExpiredError('Google Drive session expired while listing folders (401)');
+        }
         throw new Error(`Google Drive listing error (${res.status}) for ${q}`);
       }
       const data = await res.json();
@@ -363,6 +394,9 @@ export async function resumableUploadFile(
       signal,
     });
     if (!initRes.ok) {
+      if (initRes.status === 401) {
+        throw new DriveAuthExpiredError('Google Drive session expired (401)');
+      }
       throw new Error(`Failed to initiate resumable upload (${initRes.status})`);
     }
     const loc = initRes.headers.get('Location');
@@ -381,6 +415,9 @@ export async function resumableUploadFile(
       signal,
     });
     if (!emptyRes.ok) {
+      if (emptyRes.status === 401) {
+        throw new DriveAuthExpiredError('Google Drive session expired (401)');
+      }
       throw new Error(`Zero-byte upload failed (${emptyRes.status})`);
     }
     const done = await emptyRes.json();
@@ -464,6 +501,10 @@ export async function resumableUploadFile(
       continue;
     }
 
+    if (chunkRes.status === 401) {
+      throw new DriveAuthExpiredError('Google Drive session expired mid-upload (401)');
+    }
+
     throw new Error(`Chunk upload failed at offset ${offset} (HTTP ${chunkRes.status})`);
   }
 
@@ -498,6 +539,9 @@ export async function downloadDriveFileChunked(opts: {
       signal,
     });
     if (!res.ok && res.status !== 206) {
+      if (res.status === 401) {
+        throw new DriveAuthExpiredError('Google Drive session expired mid-download (401)');
+      }
       throw new Error(`Download failed at byte ${offset} (HTTP ${res.status})`);
     }
     const buf = new Uint8Array(await res.arrayBuffer());
@@ -523,6 +567,9 @@ export async function deleteDriveFile(
       body: JSON.stringify({ trashed: true }),
     });
     if (!res.ok) {
+      if (res.status === 401) {
+        throw new DriveAuthExpiredError('Google Drive session expired (401)');
+      }
       throw new Error(`Failed to move file to Google Drive trash (${res.status})`);
     }
     return;
@@ -533,6 +580,9 @@ export async function deleteDriveFile(
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) {
+    if (res.status === 401) {
+      throw new DriveAuthExpiredError('Google Drive session expired (401)');
+    }
     throw new Error(`Failed to permanently delete Drive file (${res.status})`);
   }
 }

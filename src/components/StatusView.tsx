@@ -74,10 +74,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
   const hasAnyGoogleAccount = accounts.some((a) => a.provider === 'google_drive');
   const savedQueueSummary = savedQueue ? summarizeSavedQueue(savedQueue) : null;
   const visibleCheckpoints = checkpoints.filter(
-    (c) =>
-      c.totalBytes > 0 &&
-      c.bytesTransferred < c.totalBytes &&
-      (c.bytesTransferred > 0 || c.status === 'interrupted')
+    (c) => c.totalBytes > 0 && c.bytesTransferred > 0 && c.bytesTransferred < c.totalBytes
   );
   const hasResumableSync =
     !liveProgress &&

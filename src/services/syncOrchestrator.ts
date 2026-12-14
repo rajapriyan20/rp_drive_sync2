@@ -33,6 +33,7 @@ import {
   deleteDriveFile,
   downloadDriveFileChunked,
   ensureDriveFolderPath,
+  isDriveAuthExpiredError,
   listDriveFilesRecursive,
   resumableUploadFile,
 } from './driveApi';
@@ -841,259 +842,303 @@ export async function executeSyncPlans(opts: {
         logEvent: `Starting ${orderedUploads.length.toLocaleString()} upload(s) using ${effectiveConcurrency} parallel worker${effectiveConcurrency === 1 ? '' : 's'}`,
       });
 
-      await runParallelPool({
-        items: orderedUploads,
-        concurrency: effectiveConcurrency,
-        signal,
-        worker: async (action) => {
-          const localFile = action.localFile;
-          if (!localFile) return;
+      const poolAbortController = new AbortController();
+      const forwardOuterAbort = () => poolAbortController.abort();
+      if (signal.aborted) {
+        poolAbortController.abort();
+      } else {
+        signal.addEventListener('abort', forwardOuterAbort, { once: true });
+      }
+      let authExpiredError: unknown = null;
 
-          let fileBlob: Blob | undefined;
-          const fh = fileHandles.get(action.relativePath);
-          if (fh) {
-            fileBlob = await fh.getFile();
-          } else if (dirHandle) {
+      try {
+        await runParallelPool({
+          items: orderedUploads,
+          concurrency: effectiveConcurrency,
+          signal: poolAbortController.signal,
+          worker: async (action) => {
+            if (poolAbortController.signal.aborted) return;
+            const localFile = action.localFile;
+            if (!localFile) return;
+
+            let fileBlob: Blob | undefined;
+            const fh = fileHandles.get(action.relativePath);
+            if (fh) {
+              fileBlob = await fh.getFile();
+            } else if (dirHandle) {
+              try {
+                fileBlob = await readLocalFileByRelativePath(dirHandle, action.relativePath);
+              } catch (readErr) {
+                const name = (readErr as Error)?.name || '';
+                if (name === 'NotFoundError') {
+                  // File was removed or moved on device since the earlier saved scan
+                  markActionDone(pair.id, action);
+                  actionsCompleted++;
+                  emitActiveTransfers({
+                    logEvent: `Skipped missing file (removed since earlier scan): ${localFile.name}`,
+                  });
+                  return;
+                }
+                throw readErr;
+              }
+            } else if (mobileFiles?.has(action.relativePath)) {
+              fileBlob = mobileFiles.get(action.relativePath);
+            }
+            if (!fileBlob) {
+              markActionDone(pair.id, action);
+              actionsCompleted++;
+              return;
+            }
+
+            const displayPath = `${pair.remotePath.replace(/\/+$/, '')}/${action.relativePath}`;
+            const targetRelativePath =
+              action.type === 'conflict_keep_both'
+                ? buildConflictCopyPath(action.relativePath, localFile.lastModified)
+                : action.relativePath;
+            const targetFileName = targetRelativePath.split('/').pop() || localFile.name;
+            const ckptKey = `${pair.id}::${action.relativePath}`;
+            const existingCkpt = checkpointByKey.get(ckptKey);
+            const transferId = existingCkpt?.transferId || makeId('xfer');
+            const wasResumed = Boolean(existingCkpt && existingCkpt.bytesTransferred > 0);
+
+            const activeEntry: ActiveFileTransfer = {
+              id: transferId,
+              fileName: targetFileName,
+              direction: 'upload',
+              bytesTransferred: existingCkpt?.bytesTransferred || 0,
+              totalBytes: fileBlob.size,
+              resumed: wasResumed,
+            };
+            const checkpoint: TransferCheckpoint = {
+              transferId,
+              pairId: pair.id,
+              pairName: pair.name,
+              fileName: targetFileName,
+              relativePath: action.relativePath,
+              direction: 'upload',
+              sessionUri: existingCkpt?.sessionUri,
+              bytesTransferred: existingCkpt?.bytesTransferred || 0,
+              totalBytes: fileBlob.size,
+              chunkSizeBytes,
+              status: 'in_progress',
+              updatedAt: new Date().toISOString(),
+            };
+
+            let transferFinished = false;
+            activeTransfers.set(transferId, activeEntry);
+
+            const activeCount = activeTransfers.size;
+            callbacks.onStatusMessage(
+              activeCount > 1
+                ? `Uploading ${activeCount} files in parallel (${summary.uploaded}/${orderedUploads.length})...`
+                : `Uploading ${targetFileName}...`
+            );
+            emitActiveTransfers({
+              phase: 'transferring',
+              pairName: pair.name,
+              pairIndex: ctxIdx + 1,
+              totalPairs: contexts.length,
+              headline:
+                effectiveConcurrency > 1
+                  ? `Uploading to "${pair.name}" (${activeCount} active)`
+                  : `Uploading to "${pair.name}"`,
+              currentItem: action.relativePath,
+            });
+
             try {
-              fileBlob = await readLocalFileByRelativePath(dirHandle, action.relativePath);
-            } catch (readErr) {
-              const name = (readErr as Error)?.name || '';
-              if (name === 'NotFoundError') {
-                // File was removed or moved on device since the earlier saved scan
-                markActionDone(pair.id, action);
-                actionsCompleted++;
-                emitActiveTransfers({
-                  logEvent: `Skipped missing file (removed since earlier scan): ${localFile.name}`,
-                });
+              const parentSubPath = targetRelativePath.includes('/')
+                ? targetRelativePath.slice(0, targetRelativePath.lastIndexOf('/'))
+                : '';
+              const parentFolderId = await ensureDriveFolderPath(
+                accessToken,
+                pair.remoteFolderId || 'root',
+                parentSubPath,
+                folderIdMap,
+                inFlightFolders
+              );
+
+              // Only surface/save a resumable checkpoint once real partial bytes (> 0) exist
+              if (wasResumed) {
+                await saveCheckpoint(checkpoint);
+                callbacks.onCheckpointUpdate({ ...checkpoint });
+              }
+
+              const uploaded = await resumableUploadFile({
+                accessToken,
+                file: fileBlob,
+                fileName: targetFileName,
+                parentFolderId,
+                existingFileId:
+                  action.type === 'upload_update' ? action.remoteFile?.id : undefined,
+                existingSessionUri: existingCkpt?.sessionUri,
+                chunkSizeBytes,
+                signal: poolAbortController.signal,
+                onSessionCreated: async (uri) => {
+                  if (transferFinished) return;
+                  checkpoint.sessionUri = uri;
+                  checkpoint.updatedAt = new Date().toISOString();
+                },
+                onProgress: async (bytesUploaded, totalBytes, uri) => {
+                  if (transferFinished) return;
+                  checkpoint.sessionUri = uri;
+                  checkpoint.bytesTransferred = bytesUploaded;
+                  checkpoint.totalBytes = totalBytes;
+                  checkpoint.updatedAt = new Date().toISOString();
+
+                  const isCompleteCallback = totalBytes === 0 || bytesUploaded >= totalBytes;
+                  if (!isCompleteCallback) {
+                    activeTransfers.set(transferId, {
+                      ...activeEntry,
+                      bytesTransferred: bytesUploaded,
+                      totalBytes,
+                    });
+                    emitActiveTransfers();
+                    if (bytesUploaded > 0) {
+                      await saveCheckpoint(checkpoint);
+                      if (!transferFinished) {
+                        callbacks.onCheckpointUpdate({ ...checkpoint });
+                      }
+                    }
+                  }
+                },
+              });
+
+              transferFinished = true;
+              activeTransfers.delete(transferId);
+              await deleteCheckpoint(transferId);
+              callbacks.onCheckpointRemoved(transferId);
+
+              // Persist manifest entry IMMEDIATELY so interrupting later never re-uploads this file!
+              await saveManifestEntries([
+                {
+                  key: `${pair.id}::${targetRelativePath}`,
+                  pairId: pair.id,
+                  relativePath: targetRelativePath,
+                  localMtime: localFile.lastModified,
+                  localSize: localFile.size,
+                  remoteId: uploaded.id,
+                  remoteMtime: uploaded.modifiedTime,
+                  remoteSize: uploaded.size,
+                  md5Checksum: uploaded.md5Checksum,
+                  syncedAt: Date.now(),
+                  source: 'rp_drive_sync',
+                },
+              ]);
+
+              summary.uploaded++;
+              actionsCompleted++;
+              markActionDone(pair.id, action);
+              const remainingActive = activeTransfers.size;
+              callbacks.onSummaryUpdate?.({ ...summary });
+              callbacks.onStatusMessage(
+                remainingActive > 1
+                  ? `Uploading ${remainingActive} files in parallel (${summary.uploaded}/${orderedUploads.length})...`
+                  : `Uploaded ${summary.uploaded}/${orderedUploads.length} files...`
+              );
+              emitActiveTransfers({
+                headline:
+                  remainingActive > 0 && effectiveConcurrency > 1
+                    ? `Uploading to "${pair.name}" (${remainingActive} active)`
+                    : `Uploading to "${pair.name}"`,
+                logEvent: wasResumed
+                  ? `Resumed & uploaded ${targetFileName} (${formatBytes(fileBlob.size)})`
+                  : `Uploaded ${targetFileName} (${formatBytes(fileBlob.size)})`,
+              });
+
+              callbacks.onLog({
+                id: makeId('log'),
+                sessionId,
+                pairId: pair.id,
+                pairName: pair.name,
+                kind: action.type === 'conflict_keep_both' ? 'conflict_resolved' : 'uploaded',
+                title: action.type === 'conflict_keep_both' ? 'Conflict resolved' : 'Uploaded',
+                subtitle:
+                  wasResumed && existingCkpt
+                    ? `Resumed from ${Math.round((existingCkpt.bytesTransferred / Math.max(1, fileBlob.size)) * 100)}% (${settings.chunkSizeMB} MB chunks)`
+                    : action.reason,
+                filePath: `${pair.remotePath.replace(/\/+$/, '')}/${targetRelativePath}`,
+                fileSizeBytes: fileBlob.size,
+                timestamp: new Date().toISOString(),
+                severity: 'success',
+              });
+            } catch (err) {
+              transferFinished = true;
+              activeTransfers.delete(transferId);
+
+              const persistOrDropCheckpoint = async (
+                nextStatus: 'paused' | 'interrupted',
+                errorMessage?: string
+              ) => {
+                if (checkpoint.bytesTransferred > 0 && checkpoint.bytesTransferred < checkpoint.totalBytes) {
+                  checkpoint.status = nextStatus;
+                  checkpoint.errorMessage = errorMessage;
+                  checkpoint.updatedAt = new Date().toISOString();
+                  await saveCheckpoint(checkpoint);
+                  callbacks.onCheckpointUpdate({ ...checkpoint });
+                } else {
+                  await deleteCheckpoint(transferId);
+                  callbacks.onCheckpointRemoved(transferId);
+                }
+              };
+
+              // Stop the entire parallel pool immediately on 401 auth expiry so we never
+              // hammer dozens of queued files with a dead token!
+              if (isDriveAuthExpiredError(err)) {
+                await persistOrDropCheckpoint('paused');
+                emitActiveTransfers();
+                if (!authExpiredError) {
+                  authExpiredError = err;
+                  poolAbortController.abort();
+                }
                 return;
               }
-              throw readErr;
-            }
-          } else if (mobileFiles?.has(action.relativePath)) {
-            fileBlob = mobileFiles.get(action.relativePath);
-          }
-          if (!fileBlob) {
-            markActionDone(pair.id, action);
-            actionsCompleted++;
-            return;
-          }
 
-          const displayPath = `${pair.remotePath.replace(/\/+$/, '')}/${action.relativePath}`;
-          const targetRelativePath =
-            action.type === 'conflict_keep_both'
-              ? buildConflictCopyPath(action.relativePath, localFile.lastModified)
-              : action.relativePath;
-          const targetFileName = targetRelativePath.split('/').pop() || localFile.name;
-          const ckptKey = `${pair.id}::${action.relativePath}`;
-          const existingCkpt = checkpointByKey.get(ckptKey);
-          const transferId = existingCkpt?.transferId || makeId('xfer');
-          const wasResumed = Boolean(existingCkpt && existingCkpt.bytesTransferred > 0);
-
-          const activeEntry: ActiveFileTransfer = {
-            id: transferId,
-            fileName: targetFileName,
-            direction: 'upload',
-            bytesTransferred: existingCkpt?.bytesTransferred || 0,
-            totalBytes: fileBlob.size,
-            resumed: wasResumed,
-          };
-          const checkpoint: TransferCheckpoint = {
-            transferId,
-            pairId: pair.id,
-            pairName: pair.name,
-            fileName: targetFileName,
-            relativePath: action.relativePath,
-            direction: 'upload',
-            sessionUri: existingCkpt?.sessionUri,
-            bytesTransferred: existingCkpt?.bytesTransferred || 0,
-            totalBytes: fileBlob.size,
-            chunkSizeBytes,
-            status: 'in_progress',
-            updatedAt: new Date().toISOString(),
-          };
-
-          let transferFinished = false;
-          activeTransfers.set(transferId, activeEntry);
-
-          const activeCount = activeTransfers.size;
-          callbacks.onStatusMessage(
-            activeCount > 1
-              ? `Uploading ${activeCount} files in parallel (${summary.uploaded}/${orderedUploads.length})...`
-              : `Uploading ${targetFileName}...`
-          );
-          emitActiveTransfers({
-            phase: 'transferring',
-            pairName: pair.name,
-            pairIndex: ctxIdx + 1,
-            totalPairs: contexts.length,
-            headline:
-              effectiveConcurrency > 1
-                ? `Uploading to "${pair.name}" (${activeCount} active)`
-                : `Uploading to "${pair.name}"`,
-            currentItem: action.relativePath,
-          });
-
-          try {
-            const parentSubPath = targetRelativePath.includes('/')
-              ? targetRelativePath.slice(0, targetRelativePath.lastIndexOf('/'))
-              : '';
-            const parentFolderId = await ensureDriveFolderPath(
-              accessToken,
-              pair.remoteFolderId || 'root',
-              parentSubPath,
-              folderIdMap,
-              inFlightFolders
-            );
-
-            const isMultiChunkUpload = fileBlob.size > chunkSizeBytes;
-            if (isMultiChunkUpload || existingCkpt) {
-              await saveCheckpoint(checkpoint);
-              callbacks.onCheckpointUpdate({ ...checkpoint });
-            }
-
-            const uploaded = await resumableUploadFile({
-              accessToken,
-              file: fileBlob,
-              fileName: targetFileName,
-              parentFolderId,
-              existingFileId:
-                action.type === 'upload_update' ? action.remoteFile?.id : undefined,
-              existingSessionUri: existingCkpt?.sessionUri,
-              chunkSizeBytes,
-              signal,
-              onSessionCreated: async (uri) => {
-                if (transferFinished) return;
-                checkpoint.sessionUri = uri;
-                checkpoint.updatedAt = new Date().toISOString();
-                if (isMultiChunkUpload || existingCkpt) {
-                  await saveCheckpoint(checkpoint);
-                  if (!transferFinished) {
-                    callbacks.onCheckpointUpdate({ ...checkpoint });
-                  }
+              if ((err as Error)?.name === 'AbortError' || poolAbortController.signal.aborted) {
+                await persistOrDropCheckpoint('paused');
+                emitActiveTransfers();
+                if (signal.aborted) {
+                  throw (err as Error)?.name === 'AbortError'
+                    ? err
+                    : new DOMException('Sync paused by user', 'AbortError');
                 }
-              },
-              onProgress: async (bytesUploaded, totalBytes, uri) => {
-                if (transferFinished) return;
-                checkpoint.sessionUri = uri;
-                checkpoint.bytesTransferred = bytesUploaded;
-                checkpoint.totalBytes = totalBytes;
-                checkpoint.updatedAt = new Date().toISOString();
+                return;
+              }
 
-                const isCompleteCallback = totalBytes === 0 || bytesUploaded >= totalBytes;
-                if (!isCompleteCallback) {
-                  activeTransfers.set(transferId, {
-                    ...activeEntry,
-                    bytesTransferred: bytesUploaded,
-                    totalBytes,
-                  });
-                  emitActiveTransfers();
-                  await saveCheckpoint(checkpoint);
-                  if (!transferFinished) {
-                    callbacks.onCheckpointUpdate({ ...checkpoint });
-                  }
-                }
-              },
-            });
+              const errMsg = err instanceof Error ? err.message : 'Transfer interrupted';
+              await persistOrDropCheckpoint('interrupted', errMsg);
+              emitActiveTransfers({
+                logEvent: `Transfer interrupted for ${targetFileName}: ${errMsg}`,
+              });
 
-            transferFinished = true;
-            activeTransfers.delete(transferId);
-            await deleteCheckpoint(transferId);
-            callbacks.onCheckpointRemoved(transferId);
-
-            // Persist manifest entry IMMEDIATELY so interrupting later never re-uploads this file!
-            await saveManifestEntries([
-              {
-                key: `${pair.id}::${targetRelativePath}`,
+              callbacks.onLog({
+                id: makeId('log'),
+                sessionId,
                 pairId: pair.id,
-                relativePath: targetRelativePath,
-                localMtime: localFile.lastModified,
-                localSize: localFile.size,
-                remoteId: uploaded.id,
-                remoteMtime: uploaded.modifiedTime,
-                remoteSize: uploaded.size,
-                md5Checksum: uploaded.md5Checksum,
-                syncedAt: Date.now(),
-                source: 'rp_drive_sync',
-              },
-            ]);
-
-            summary.uploaded++;
-            actionsCompleted++;
-            markActionDone(pair.id, action);
-            const remainingActive = activeTransfers.size;
-            callbacks.onSummaryUpdate?.({ ...summary });
-            callbacks.onStatusMessage(
-              remainingActive > 1
-                ? `Uploading ${remainingActive} files in parallel (${summary.uploaded}/${orderedUploads.length})...`
-                : `Uploaded ${summary.uploaded}/${orderedUploads.length} files...`
-            );
-            emitActiveTransfers({
-              headline:
-                remainingActive > 0 && effectiveConcurrency > 1
-                  ? `Uploading to "${pair.name}" (${remainingActive} active)`
-                  : `Uploading to "${pair.name}"`,
-              logEvent: wasResumed
-                ? `Resumed & uploaded ${targetFileName} (${formatBytes(fileBlob.size)})`
-                : `Uploaded ${targetFileName} (${formatBytes(fileBlob.size)})`,
-            });
-
-            callbacks.onLog({
-              id: makeId('log'),
-              sessionId,
-              pairId: pair.id,
-              pairName: pair.name,
-              kind: action.type === 'conflict_keep_both' ? 'conflict_resolved' : 'uploaded',
-              title: action.type === 'conflict_keep_both' ? 'Conflict resolved' : 'Uploaded',
-              subtitle:
-                wasResumed && existingCkpt
-                  ? `Resumed from ${Math.round((existingCkpt.bytesTransferred / Math.max(1, fileBlob.size)) * 100)}% (${settings.chunkSizeMB} MB chunks)`
-                  : action.reason,
-              filePath: `${pair.remotePath.replace(/\/+$/, '')}/${targetRelativePath}`,
-              fileSizeBytes: fileBlob.size,
-              timestamp: new Date().toISOString(),
-              severity: 'success',
-            });
-          } catch (err) {
-            transferFinished = true;
-            activeTransfers.delete(transferId);
-            if ((err as Error)?.name === 'AbortError' || signal.aborted) {
-              checkpoint.status = 'paused';
-              checkpoint.updatedAt = new Date().toISOString();
-              await saveCheckpoint(checkpoint);
-              callbacks.onCheckpointUpdate({ ...checkpoint });
-              emitActiveTransfers();
-              throw (err as Error)?.name === 'AbortError'
-                ? err
-                : new DOMException('Sync paused by user', 'AbortError');
+                pairName: pair.name,
+                kind: 'error',
+                title: 'Error',
+                subtitle:
+                  checkpoint.bytesTransferred > 0
+                    ? `${errMsg} — checkpoint saved for resume`
+                    : `${errMsg} — queued for retry on next resume`,
+                filePath: displayPath,
+                fileSizeBytes: fileBlob.size,
+                timestamp: new Date().toISOString(),
+                severity: 'error',
+              });
+            } finally {
+              transferFinished = true;
+              activeTransfers.delete(transferId);
             }
-            checkpoint.status = 'interrupted';
-            checkpoint.errorMessage = err instanceof Error ? err.message : 'Transfer interrupted';
-            checkpoint.updatedAt = new Date().toISOString();
-            await saveCheckpoint(checkpoint);
-            callbacks.onCheckpointUpdate({ ...checkpoint });
-            emitActiveTransfers({
-              logEvent: `Paused/saved checkpoint for ${targetFileName}: ${checkpoint.errorMessage}`,
-            });
+          },
+        });
+      } finally {
+        signal.removeEventListener('abort', forwardOuterAbort);
+      }
 
-            callbacks.onLog({
-              id: makeId('log'),
-              sessionId,
-              pairId: pair.id,
-              pairName: pair.name,
-              kind: 'error',
-              title: 'Error',
-              subtitle: `${checkpoint.errorMessage} — checkpoint saved for resume`,
-              filePath: displayPath,
-              fileSizeBytes: fileBlob.size,
-              timestamp: new Date().toISOString(),
-              severity: 'error',
-            });
-          } finally {
-            transferFinished = true;
-            activeTransfers.delete(transferId);
-          }
-        },
-      });
+      if (authExpiredError) {
+        throw authExpiredError;
+      }
     }
 
     // ------------------------------------------------------------------
@@ -1156,8 +1201,20 @@ export async function executeSyncPlans(opts: {
           status: 'in_progress',
           updatedAt: new Date().toISOString(),
         };
-        await saveCheckpoint(checkpoint);
-        callbacks.onCheckpointUpdate(checkpoint);
+        if (canResumeDisk) {
+          await saveCheckpoint(checkpoint);
+          callbacks.onCheckpointUpdate(checkpoint);
+        }
+
+        const persistOrDropDownloadCheckpoint = async () => {
+          if (checkpoint.bytesTransferred > 0 && checkpoint.bytesTransferred < remoteFile.size) {
+            await saveCheckpoint(checkpoint);
+            callbacks.onCheckpointUpdate({ ...checkpoint });
+          } else {
+            await deleteCheckpoint(transferId);
+            callbacks.onCheckpointRemoved(transferId);
+          }
+        };
 
         try {
           if (dirHandle) {
@@ -1182,7 +1239,7 @@ export async function executeSyncPlans(opts: {
                   }
                   checkpoint.bytesTransferred = nextOffset;
                   checkpoint.updatedAt = new Date().toISOString();
-                  if (nextOffset < remoteFile.size) {
+                  if (nextOffset > 0 && nextOffset < remoteFile.size) {
                     await saveCheckpoint(checkpoint);
                     callbacks.onCheckpointUpdate({ ...checkpoint });
                     activeTransfers.set(transferId, {
@@ -1213,7 +1270,7 @@ export async function executeSyncPlans(opts: {
                 }
                 checkpoint.bytesTransferred = nextOffset;
                 checkpoint.updatedAt = new Date().toISOString();
-                if (nextOffset < remoteFile.size) {
+                if (nextOffset > 0 && nextOffset < remoteFile.size) {
                   await saveCheckpoint(checkpoint);
                   callbacks.onCheckpointUpdate({ ...checkpoint });
                   activeTransfers.set(transferId, {
@@ -1277,18 +1334,24 @@ export async function executeSyncPlans(opts: {
           if ((err as Error)?.name === 'AbortError' || signal.aborted) {
             checkpoint.status = 'paused';
             checkpoint.updatedAt = new Date().toISOString();
-            await saveCheckpoint(checkpoint);
-            callbacks.onCheckpointUpdate({ ...checkpoint });
+            await persistOrDropDownloadCheckpoint();
             emitActiveTransfers();
             throw (err as Error)?.name === 'AbortError'
               ? err
               : new DOMException('Sync paused by user', 'AbortError');
           }
+          if (isDriveAuthExpiredError(err)) {
+            checkpoint.status = 'paused';
+            checkpoint.errorMessage = err.message;
+            checkpoint.updatedAt = new Date().toISOString();
+            await persistOrDropDownloadCheckpoint();
+            emitActiveTransfers();
+            throw err;
+          }
           checkpoint.status = 'interrupted';
           checkpoint.errorMessage = err instanceof Error ? err.message : 'Download interrupted';
           checkpoint.updatedAt = new Date().toISOString();
-          await saveCheckpoint(checkpoint);
-          callbacks.onCheckpointUpdate({ ...checkpoint });
+          await persistOrDropDownloadCheckpoint();
           emitActiveTransfers();
 
           callbacks.onLog({
@@ -1298,7 +1361,10 @@ export async function executeSyncPlans(opts: {
             pairName: pair.name,
             kind: 'error',
             title: 'Error',
-            subtitle: `${checkpoint.errorMessage} — checkpoint saved for resume`,
+            subtitle:
+              checkpoint.bytesTransferred > 0
+                ? `${checkpoint.errorMessage} — checkpoint saved for resume`
+                : `${checkpoint.errorMessage} — queued to retry on resume`,
             filePath: displayPath,
             fileSizeBytes: remoteFile.size,
             timestamp: new Date().toISOString(),

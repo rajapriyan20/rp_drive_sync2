@@ -51,7 +51,7 @@ import {
   saveSyncQueue,
   wipeAllLocalData,
 } from './services/db';
-import { fetchDriveAbout } from './services/driveApi';
+import { fetchDriveAbout, isDriveAuthExpiredError } from './services/driveApi';
 import {
   clearAllMobileSelections,
   clearMobileFolderFiles,
@@ -642,25 +642,51 @@ export default function App() {
         }
       } catch (err) {
         const isPaused = (err as Error)?.name === 'AbortError';
+        const isAuthExpired = isDriveAuthExpiredError(err);
         const rawErrMsg = err instanceof Error ? err.message : 'Sync interrupted';
         const isNetworkDrop =
           !isPaused &&
+          !isAuthExpired &&
           (!navigator.onLine ||
             /network|failed to fetch|offline|timeout|load failed|connection/i.test(rawErrMsg));
         const endIso = new Date().toISOString();
         const durationSec = Math.max(1, Math.round((Date.now() - startMs) / 1000));
         const resumableIds = contexts.map((c) => c.pair.id);
 
+        if (isAuthExpired) {
+          // Clear expired in-memory Drive tokens so tapping Resume triggers 1-tap session refresh
+          const affectedAccIds = new Set(contexts.map((c) => c.pair.accountId));
+          setAccounts((prev) =>
+            prev.map((acc) => {
+              if (acc.provider === 'google_drive' && affectedAccIds.has(acc.id)) {
+                clearAccountToken(acc.email);
+                return { ...acc, isConnected: false };
+              }
+              return acc;
+            })
+          );
+          showToast(
+            'info',
+            'Your 1-hour Google Drive session expired mid-sync. Completed files and your scan queue are saved — tap Resume sync to refresh in 1 tap and continue.'
+          );
+        }
+
         const abortLog: SyncLogEntry = {
           id: `log-abort-${Date.now()}`,
           sessionId,
           kind: 'session_end',
-          title: isPaused ? 'Sync paused' : 'Sync interrupted',
-          subtitle: isPaused
-            ? 'Paused by user — completed files and byte-offset checkpoints saved for resume'
-            : `${rawErrMsg} — progress saved for resume`,
+          title: isAuthExpired
+            ? 'Session expired (paused)'
+            : isPaused
+              ? 'Sync paused'
+              : 'Sync interrupted',
+          subtitle: isAuthExpired
+            ? 'Google Drive access token expired after 1 hour — saved scan queue preserved for 1-tap resume'
+            : isPaused
+              ? 'Paused by user — completed files and byte-offset checkpoints saved for resume'
+              : `${rawErrMsg} — progress saved for resume`,
           timestamp: endIso,
-          severity: isPaused ? 'warning' : 'error',
+          severity: isPaused || isAuthExpired ? 'warning' : 'error',
         };
         setLogs((prev) => [abortLog, ...prev]);
         void appendLogEntries([abortLog]);
@@ -668,14 +694,16 @@ export default function App() {
         setStatus((prev) => {
           const nextStatus: SyncStatusState = {
             ...prev,
-            engineState: isPaused ? 'paused' : 'error',
+            engineState: isPaused || isAuthExpired ? 'paused' : 'error',
             lastSyncEndedAt: endIso,
             lastDurationSeconds: durationSec,
-            statusMessage: isPaused
-              ? 'Paused (ready to resume)'
-              : isNetworkDrop
-                ? 'Network interrupted (ready to resume)'
-                : 'Interrupted (ready to resume)',
+            statusMessage: isAuthExpired
+              ? 'Google Drive session expired — tap Resume sync'
+              : isPaused
+                ? 'Paused (ready to resume)'
+                : isNetworkDrop
+                  ? 'Network interrupted (ready to resume)'
+                  : 'Interrupted (ready to resume)',
             activeSessionId: null,
             resumablePairIds: resumableIds,
             interruptedByNetwork: isNetworkDrop,
