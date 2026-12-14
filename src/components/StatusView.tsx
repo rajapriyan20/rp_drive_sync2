@@ -19,6 +19,7 @@ import { summarizeSavedQueue } from '../engine/savedQueue';
 import {
   AppSettings,
   CloudAccount,
+  FolderIndexSnapshot,
   LiveSyncProgress,
   SavedSyncQueue,
   SyncStatusState,
@@ -33,6 +34,7 @@ interface StatusViewProps {
   status: SyncStatusState;
   liveProgress: LiveSyncProgress | null;
   savedQueue: SavedSyncQueue | null;
+  folderIndexes: Record<string, FolderIndexSnapshot>;
   settings: AppSettings;
   accounts: CloudAccount[];
   checkpoints: TransferCheckpoint[];
@@ -54,6 +56,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
   status,
   liveProgress,
   savedQueue,
+  folderIndexes,
   settings,
   accounts,
   checkpoints,
@@ -73,6 +76,9 @@ export const StatusView: React.FC<StatusViewProps> = ({
   const standalonePwa = isStandalonePWA();
   const hasAnyGoogleAccount = accounts.some((a) => a.provider === 'google_drive');
   const savedQueueSummary = savedQueue ? summarizeSavedQueue(savedQueue) : null;
+  const cachedIndexFileCount = Object.values(folderIndexes)
+    .filter((idx) => idx.localScanComplete)
+    .reduce((sum, idx) => sum + idx.localFiles.length, 0);
   const visibleCheckpoints = checkpoints.filter(
     (c) => c.totalBytes > 0 && c.bytesTransferred > 0 && c.bytesTransferred < c.totalBytes
   );
@@ -122,7 +128,9 @@ export const StatusView: React.FC<StatusViewProps> = ({
             <p className="text-xs leading-relaxed text-[#7A5408] dark:text-[#E5C97B]">
               {savedQueueSummary && savedQueueSummary.totalRemaining > 0
                 ? `Earlier scan remembered (${savedQueueSummary.totalRemaining.toLocaleString()} ${savedQueueSummary.totalRemaining === 1 ? 'item' : 'items'} remaining). Tap Resume sync to continue immediately without re-scanning or start a fresh scan.`
-                : 'Every completed file and active byte-offset checkpoint is saved in your encrypted local vault. Resuming picks up right where it stopped without re-uploading finished files.'}
+                : cachedIndexFileCount > 0
+                  ? `On-device folder index saved (${cachedIndexFileCount.toLocaleString()} files). Tap Resume sync to continue using your saved index without re-scanning your device folder.`
+                  : 'Every completed file and active byte-offset checkpoint is saved in your encrypted local vault. Resuming picks up right where it stopped without re-uploading finished files.'}
             </p>
           </div>
           <button

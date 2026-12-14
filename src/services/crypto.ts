@@ -31,11 +31,13 @@ export interface PinDigestRecord {
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const CHUNK_SIZE = 0x4000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
+    parts.push(String.fromCharCode.apply(null, Array.from(slice)));
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
 }
 
 export function base64ToBytes(b64: string): Uint8Array {

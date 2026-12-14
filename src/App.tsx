@@ -12,6 +12,7 @@ import {
   CloudAccount,
   DEFAULT_APP_SETTINGS,
   FolderFilters,
+  FolderIndexSnapshot,
   FolderPair,
   LiveSyncProgress,
   ManifestEntry,
@@ -21,6 +22,10 @@ import {
   TransferCheckpoint,
 } from './types/sync';
 import { User } from 'firebase/auth';
+import {
+  getUsableFolderIndexes,
+  hasCompleteLocalIndexesForPairs,
+} from './engine/folderIndex';
 import { pruneCompletedQueueActions } from './engine/savedQueue';
 import {
   clearAccountToken,
@@ -61,6 +66,7 @@ import {
 } from './services/localFs';
 import {
   buildSyncPlans,
+  buildSyncPlansFromIndex,
   executeSyncPlans,
   hydrateContextsFromSavedQueue,
   LiveProgressPatch,
@@ -74,7 +80,7 @@ import { SettingsSectionId, SettingsView } from './components/SettingsView';
 import { FolderPairModal } from './components/FolderPairModal';
 import { FolderFiltersModal } from './components/FolderFiltersModal';
 import { ConfirmActionModal, ConfirmModalConfig } from './components/ConfirmActionModal';
-import { ResumeSyncModal } from './components/ResumeSyncModal';
+import { ResumeModalRequest, ResumeSyncModal } from './components/ResumeSyncModal';
 import { PinLockScreen } from './components/PinLockScreen';
 import { LiveSyncCompactBanner } from './components/LiveSyncPanel';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
@@ -114,6 +120,7 @@ export default function App() {
   const [logs, setLogs] = useState<SyncLogEntry[]>([]);
   const [manifest, setManifest] = useState<ManifestEntry[]>([]);
   const [savedQueue, setSavedQueue] = useState<SavedSyncQueue | null>(null);
+  const [folderIndexes, setFolderIndexes] = useState<Record<string, FolderIndexSnapshot>>({});
 
   const [isLocked, setIsLocked] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
@@ -129,9 +136,13 @@ export default function App() {
   const [editingPair, setEditingPair] = useState<FolderPair | null>(null);
   const [filtersModalPair, setFiltersModalPair] = useState<FolderPair | null>(null);
   const [confirmModal, setConfirmModal] = useState<ConfirmModalConfig | null>(null);
-  const [resumeModalQueue, setResumeModalQueue] = useState<SavedSyncQueue | null>(null);
+  const [resumeModalRequest, setResumeModalRequest] = useState<ResumeModalRequest | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+
+  const handleFolderIndexUpdate = useCallback((index: FolderIndexSnapshot) => {
+    setFolderIndexes((prev) => ({ ...prev, [index.pairId]: index }));
+  }, []);
 
   // Hydrate encrypted IndexedDB vault on startup (zero sample data)
   useEffect(() => {
@@ -177,6 +188,7 @@ export default function App() {
         setCheckpoints(data.checkpoints);
         setLogs(data.logs);
         setManifest(data.manifest);
+        setFolderIndexes(data.folderIndexes);
 
         const urlParams = new URLSearchParams(window.location.search);
         const autostart = urlParams.get('autostart') === '1';
@@ -592,6 +604,7 @@ export default function App() {
             onSavedQueueChange: (nextQueue) => {
               setSavedQueue(nextQueue);
             },
+            onFolderIndexUpdate: handleFolderIndexUpdate,
           },
         });
 
@@ -721,7 +734,7 @@ export default function App() {
         setLiveProgress(null);
       }
     },
-    [applyLivePatch, checkpoints, settings]
+    [applyLivePatch, checkpoints, handleFolderIndexUpdate, settings, showToast]
   );
 
   // Trigger sync for all enabled pairs or one specific pair
@@ -883,6 +896,8 @@ export default function App() {
           allowPermissionPrompt: !isBackground,
           onProgress: (msg) => setStatus((prev) => ({ ...prev, statusMessage: msg })),
           onLiveProgress: applyLivePatch,
+          onFolderIndexUpdate: handleFolderIndexUpdate,
+          onSavedQueueChange: (nextQueue) => setSavedQueue(nextQueue),
         });
 
         if (contexts.length === 0 && errors.length > 0) {
@@ -984,6 +999,7 @@ export default function App() {
       accounts,
       applyLivePatch,
       finalizeGoogleConnection,
+      handleFolderIndexUpdate,
       manifest,
       pairs,
       runApprovedSync,
@@ -1000,7 +1016,7 @@ export default function App() {
   // Immediately resume remaining queued items from the earlier saved scan without rescanning!
   const handleContinueFromSavedQueue = useCallback(
     async (queueToResume: SavedSyncQueue) => {
-      setResumeModalQueue(null);
+      setResumeModalRequest(null);
       if (status.engineState === 'syncing') return;
 
       const pruned = pruneCompletedQueueActions(queueToResume, manifest);
@@ -1159,65 +1175,286 @@ export default function App() {
     ]
   );
 
+  // Use the persistent on-device folder index in IndexedDB to skip scanning the device folder completely
+  const handleContinueFromFolderIndex = useCallback(
+    async (targetPairs: FolderPair[]) => {
+      setResumeModalRequest(null);
+      if (status.engineState === 'syncing' || targetPairs.length === 0) return;
+
+      // 1. Pre-authorize local folder handles immediately while user tap activation is fresh
+      for (const pair of targetPairs) {
+        if (!pair.localHandleKey) continue;
+        const dirHandle = await getDirectoryHandle(pair.localHandleKey);
+        if (!dirHandle) continue;
+        const permStatus = await ensureDirectoryPermission(
+          dirHandle,
+          pair.syncMode === 'upload_only' ? 'read' : 'readwrite',
+          { allowPrompt: true }
+        );
+        if (permStatus === 'needs_user_activation') {
+          showToast(
+            'info',
+            `Tap Resume sync again to grant local folder access for "${pair.localPath}".`
+          );
+          return;
+        }
+        if (permStatus === 'denied') {
+          showToast('error', `Permission denied for local folder "${pair.localPath}".`);
+          return;
+        }
+      }
+
+      // 2. Refresh Google Drive token in 1 tap if cleared after a GitHub reload
+      let effectiveAccounts = accounts;
+      const neededGoogleAccountIds = new Set(targetPairs.map((p) => p.accountId));
+      const staleGoogleAcc = accounts.find(
+        (acc) =>
+          neededGoogleAccountIds.has(acc.id) &&
+          acc.provider === 'google_drive' &&
+          !getAccessToken(acc.email)
+      );
+
+      if (staleGoogleAcc) {
+        setAuthError(null);
+        setIsSigningIn(true);
+        showToast('info', `Refreshing Google Drive session for ${staleGoogleAcc.email}...`);
+        try {
+          const result = await googleSignIn(false, staleGoogleAcc.email);
+          if (!result) return;
+          await finalizeGoogleConnection(result.user, result.accessToken);
+          effectiveAccounts = accounts.map((a) =>
+            a.id === staleGoogleAcc.id ||
+            a.email.toLowerCase() === (result.user.email || '').toLowerCase()
+              ? { ...a, isConnected: true }
+              : a
+          );
+        } catch (err) {
+          const message = formatAuthError(err);
+          setAuthError(message);
+          showToast('error', message);
+          return;
+        } finally {
+          setIsSigningIn(false);
+        }
+      }
+
+      const planController = new AbortController();
+      abortControllerRef.current = planController;
+      setStatus((prev) => ({
+        ...prev,
+        engineState: 'syncing',
+        statusMessage: `Loading saved index for "${targetPairs[0].name}"...`,
+        interruptedByNetwork: false,
+      }));
+
+      try {
+        const { contexts, errors } = await buildSyncPlansFromIndex({
+          pairs: targetPairs,
+          indexesByPair: folderIndexes,
+          accounts: effectiveAccounts,
+          manifest,
+          settings,
+          signal: planController.signal,
+          allowPermissionPrompt: true,
+          onProgress: (msg) => setStatus((prev) => ({ ...prev, statusMessage: msg })),
+          onLiveProgress: applyLivePatch,
+          onFolderIndexUpdate: handleFolderIndexUpdate,
+          onSavedQueueChange: (nextQueue) => setSavedQueue(nextQueue),
+        });
+
+        if (contexts.length === 0 && errors.length > 0) {
+          const stampedErrors = errors.map((e) => ({
+            ...e,
+            sessionId: `index-${Date.now()}`,
+          }));
+          setLogs((prev) => [...stampedErrors, ...prev]);
+          void appendLogEntries(stampedErrors);
+          setLiveProgress(null);
+          abortControllerRef.current = null;
+          setStatus((prev) => ({ ...prev, engineState: 'error', statusMessage: 'Action needed' }));
+          showToast('error', errors[0].subtitle || 'Could not sync using saved device index.');
+          return;
+        }
+
+        if (planHasDestructiveMutations(contexts)) {
+          const affectedItems: string[] = [];
+          let remoteDeletes = 0;
+          let localDeletes = 0;
+          let overwrites = 0;
+
+          for (const ctx of contexts) {
+            for (const a of ctx.plan.actions) {
+              if (a.type === 'delete_remote') {
+                remoteDeletes++;
+                affectedItems.push(`Delete in Drive: ${ctx.pair.remotePath}/${a.relativePath}`);
+              } else if (a.type === 'delete_local') {
+                localDeletes++;
+                affectedItems.push(`Delete locally: ${ctx.pair.localPath}/${a.relativePath}`);
+              } else if (a.type === 'upload_update' || a.type === 'download_update') {
+                overwrites++;
+                affectedItems.push(`Overwrite: ${a.relativePath}`);
+              }
+            }
+          }
+
+          setLiveProgress(null);
+          abortControllerRef.current = null;
+          setStatus((prev) => ({ ...prev, engineState: 'ready', statusMessage: 'Ready' }));
+
+          setConfirmModal({
+            title: 'Confirm file changes before syncing',
+            description: `This sync cycle will perform ${overwrites} overwrite(s), ${remoteDeletes} Google Drive deletion(s), and ${localDeletes} local deletion(s). Review affected items below before continuing.`,
+            items: affectedItems,
+            confirmLabel: 'Confirm & sync',
+            tone: remoteDeletes > 0 || localDeletes > 0 ? 'danger' : 'primary',
+            requirePin:
+              settings.security.pinEnabled && settings.security.requirePinForDestructive,
+            pinRecord: settings.security.pinRecord,
+            onConfirm: () => {
+              setConfirmModal(null);
+              void runApprovedSync(contexts, errors);
+            },
+          });
+          return;
+        }
+
+        showToast('info', 'Using saved on-device folder index — skipped device folder scan.');
+        await runApprovedSync(contexts, errors);
+      } catch (err) {
+        const isPaused = (err as Error)?.name === 'AbortError';
+        const rawErrMsg = err instanceof Error ? err.message : 'Unable to sync from saved index.';
+        setLiveProgress(null);
+        abortControllerRef.current = null;
+        setStatus((prev) => {
+          const nextStatus: SyncStatusState = {
+            ...prev,
+            engineState: isPaused ? 'paused' : 'error',
+            statusMessage: isPaused ? 'Paused (ready to resume)' : 'Error',
+            resumablePairIds: targetPairs.map((p) => p.id),
+          };
+          void saveStatus(nextStatus);
+          return nextStatus;
+        });
+        showToast(
+          isPaused ? 'info' : 'error',
+          isPaused ? 'Sync paused. Your saved device index is preserved.' : rawErrMsg
+        );
+      }
+    },
+    [
+      accounts,
+      applyLivePatch,
+      finalizeGoogleConnection,
+      folderIndexes,
+      handleFolderIndexUpdate,
+      manifest,
+      runApprovedSync,
+      settings,
+      showToast,
+      status.engineState,
+    ]
+  );
+
   const handleRescanAndSync = useCallback(
-    async (queueToClear?: SavedSyncQueue | null) => {
-      setResumeModalQueue(null);
+    async (request?: ResumeModalRequest | null) => {
+      setResumeModalRequest(null);
       await clearSyncQueue();
       setSavedQueue(null);
 
-      const savedIds =
-        queueToClear?.pairs.map((p) => p.pairId) ?? status.resumablePairIds ?? [];
       const targetPairs =
-        savedIds.length > 0
-          ? pairs.filter((p) => savedIds.includes(p.id))
+        request?.targetPairs && request.targetPairs.length > 0
+          ? request.targetPairs
           : pairs.filter((p) => p.enabled);
 
       void handleTriggerSync(targetPairs.length > 0 ? targetPairs : undefined);
     },
-    [handleTriggerSync, pairs, status.resumablePairIds]
+    [handleTriggerSync, pairs]
   );
 
-  const handleResumeSync = useCallback(() => {
-    const pruned = savedQueue ? pruneCompletedQueueActions(savedQueue, manifest) : null;
-    if (pruned) {
-      setResumeModalQueue(pruned);
-      return;
-    }
+  /**
+   * Unified entry point for ALL manual sync / resume buttons so the user is NEVER
+   * forced into a full device folder scan when either a saved queue OR a complete
+   * on-device folder index already exists in IndexedDB.
+   */
+  const requestSyncWithSavedChoice = useCallback(
+    (explicitPairs?: FolderPair[]) => {
+      if (status.engineState === 'syncing') return;
 
-    const savedIds = status.resumablePairIds ?? [];
-    const checkpointIds = Array.from(new Set(checkpoints.map((c) => c.pairId)));
-    const idsToResume = savedIds.length > 0 ? savedIds : checkpointIds;
-    const targetPairs =
-      idsToResume.length > 0
-        ? pairs.filter((p) => idsToResume.includes(p.id))
-        : pairs.filter((p) => p.enabled);
+      const resolvedPairs =
+        explicitPairs && explicitPairs.length > 0
+          ? explicitPairs
+          : (() => {
+              const savedIds = status.resumablePairIds ?? [];
+              const checkpointIds = Array.from(new Set(checkpoints.map((c) => c.pairId)));
+              const preferredIds = savedIds.length > 0 ? savedIds : checkpointIds;
+              const matched =
+                preferredIds.length > 0
+                  ? pairs.filter((p) => preferredIds.includes(p.id))
+                  : [];
+              return matched.length > 0 ? matched : pairs.filter((p) => p.enabled);
+            })();
 
-    if (targetPairs.length === 0) {
-      void handleTriggerSync();
-      return;
-    }
-    void handleTriggerSync(targetPairs);
-  }, [checkpoints, handleTriggerSync, manifest, pairs, savedQueue, status.resumablePairIds]);
+      const targetPairIdSet = new Set(resolvedPairs.map((p) => p.id));
 
-  const handleResumeCheckpoint = useCallback(
-    (ckpt: TransferCheckpoint) => {
+      // 1. Prefer an unfinished saved queue matching these pairs
       const pruned = savedQueue ? pruneCompletedQueueActions(savedQueue, manifest) : null;
-      if (pruned && pruned.pairs.some((p) => p.pairId === ckpt.pairId)) {
-        setResumeModalQueue({
-          ...pruned,
-          pairs: pruned.pairs.filter((p) => p.pairId === ckpt.pairId),
+      if (pruned) {
+        const filteredQueuePairs =
+          targetPairIdSet.size > 0
+            ? pruned.pairs.filter((qp) => targetPairIdSet.has(qp.pairId))
+            : pruned.pairs;
+        if (filteredQueuePairs.length > 0) {
+          const queuePairIds = new Set(filteredQueuePairs.map((qp) => qp.pairId));
+          const queueTargetPairs = pairs.filter((p) => queuePairIds.has(p.id));
+          setResumeModalRequest({
+            mode: 'saved_queue',
+            queue: { ...pruned, pairs: filteredQueuePairs },
+            targetPairs: queueTargetPairs.length > 0 ? queueTargetPairs : resolvedPairs,
+          });
+          return;
+        }
+      }
+
+      // 2. Otherwise, check if our persistent on-device folder index already covers these pairs!
+      if (hasCompleteLocalIndexesForPairs(resolvedPairs, folderIndexes)) {
+        const usableIndexes = getUsableFolderIndexes(resolvedPairs, folderIndexes);
+        setResumeModalRequest({
+          mode: 'folder_index',
+          indexes: usableIndexes,
+          targetPairs: resolvedPairs,
         });
         return;
       }
 
+      // 3. First-time sync for these pairs: run full scan (which saves the index as it finishes)
+      void handleTriggerSync(resolvedPairs.length > 0 ? resolvedPairs : undefined);
+    },
+    [
+      checkpoints,
+      folderIndexes,
+      handleTriggerSync,
+      manifest,
+      pairs,
+      savedQueue,
+      status.engineState,
+      status.resumablePairIds,
+    ]
+  );
+
+  const handleResumeSync = useCallback(() => {
+    requestSyncWithSavedChoice();
+  }, [requestSyncWithSavedChoice]);
+
+  const handleResumeCheckpoint = useCallback(
+    (ckpt: TransferCheckpoint) => {
       const targetPair = pairs.find((p) => p.id === ckpt.pairId);
       if (!targetPair) {
         showToast('error', 'The folder pair for this transfer was removed.');
         return;
       }
-      void handleTriggerSync([targetPair]);
+      requestSyncWithSavedChoice([targetPair]);
     },
-    [handleTriggerSync, manifest, pairs, savedQueue, showToast]
+    [pairs, requestSyncWithSavedChoice, showToast]
   );
 
   const handleDiscardCheckpoint = useCallback((transferId: string) => {
@@ -1246,8 +1483,14 @@ export default function App() {
       });
 
       if (allTokensReady) {
-        showToast('info', 'Connection restored — resuming sync automatically from saved checkpoints.');
-        void handleTriggerSync(targetPairs, { background: true });
+        const pruned = savedQueue ? pruneCompletedQueueActions(savedQueue, manifest) : null;
+        if (pruned) {
+          showToast('info', 'Connection restored — resuming directly from saved scan queue.');
+          void handleContinueFromSavedQueue(pruned);
+        } else {
+          showToast('info', 'Connection restored — resuming sync automatically from saved checkpoints.');
+          void handleTriggerSync(targetPairs, { background: true });
+        }
       } else {
         showToast('info', 'Connection restored — tap Resume sync to continue from saved checkpoints.');
       }
@@ -1257,9 +1500,12 @@ export default function App() {
     return () => window.removeEventListener('online', handleOnline);
   }, [
     accounts,
+    handleContinueFromSavedQueue,
     handleTriggerSync,
     hydrated,
+    manifest,
     pairs,
+    savedQueue,
     showToast,
     status.engineState,
     status.interruptedByNetwork,
@@ -1401,6 +1647,12 @@ export default function App() {
           clearMobileFolderFiles(pair.id);
           void deleteFolderPair(pair.id);
           setPairs((prev) => prev.filter((p) => p.id !== pair.id));
+          setFolderIndexes((prev) => {
+            if (!prev[pair.id]) return prev;
+            const next = { ...prev };
+            delete next[pair.id];
+            return next;
+          });
           setSavedQueue((prev) => {
             if (!prev) return null;
             const remainingPairs = prev.pairs.filter((p) => p.pairId !== pair.id);
@@ -1528,7 +1780,8 @@ export default function App() {
         setLogs([]);
         setManifest([]);
         setSavedQueue(null);
-        setResumeModalQueue(null);
+        setFolderIndexes({});
+        setResumeModalRequest(null);
         setShowSettings(false);
         setActiveTab('status');
         showToast('info', 'All local vault data and session tokens have been wiped.');
@@ -1614,10 +1867,8 @@ export default function App() {
               onClick={() => {
                 if (isSyncing) {
                   handlePauseSync();
-                } else if (savedQueue) {
-                  handleResumeSync();
                 } else {
-                  void handleTriggerSync();
+                  requestSyncWithSavedChoice();
                 }
               }}
               aria-label={isSyncing ? 'Pause current sync' : 'Sync now'}
@@ -1809,6 +2060,7 @@ export default function App() {
             status={status}
             liveProgress={liveProgress}
             savedQueue={savedQueue}
+            folderIndexes={folderIndexes}
             settings={settings}
             accounts={accounts}
             checkpoints={checkpoints}
@@ -1839,6 +2091,7 @@ export default function App() {
           <SyncedFoldersView
             pairs={pairs}
             accounts={accounts}
+            folderIndexes={folderIndexes}
             settings={settings}
             isSyncing={isSyncing}
             onToggleMasterAutosync={(enabled) =>
@@ -1854,7 +2107,7 @@ export default function App() {
               setPairModalOpen(true);
             }}
             onEditFilters={(pair) => setFiltersModalPair(pair)}
-            onSyncPairNow={(pair) => void handleTriggerSync([pair])}
+            onSyncPairNow={(pair) => requestSyncWithSavedChoice([pair])}
             onLinkLocalFolder={(pair) => void handleLinkLocalFolder(pair)}
             onLinkMobileFiles={handleLinkMobileFiles}
             onDeletePair={handleDeletePair}
@@ -1869,10 +2122,8 @@ export default function App() {
           onClick={() => {
             if (isSyncing) {
               handlePauseSync();
-            } else if (savedQueue) {
-              handleResumeSync();
             } else {
-              void handleTriggerSync();
+              requestSyncWithSavedChoice();
             }
           }}
           aria-label={isSyncing ? 'Pause active sync' : 'Run manual sync'}
@@ -1921,15 +2172,17 @@ export default function App() {
       />
 
       <ResumeSyncModal
-        savedQueue={resumeModalQueue}
-        isOpen={Boolean(resumeModalQueue)}
-        onContinueWithoutScan={() => {
-          if (resumeModalQueue) {
-            void handleContinueFromSavedQueue(resumeModalQueue);
+        request={resumeModalRequest}
+        onUseSavedState={() => {
+          if (!resumeModalRequest) return;
+          if (resumeModalRequest.mode === 'saved_queue') {
+            void handleContinueFromSavedQueue(resumeModalRequest.queue);
+          } else {
+            void handleContinueFromFolderIndex(resumeModalRequest.targetPairs);
           }
         }}
-        onScanAgain={() => void handleRescanAndSync(resumeModalQueue)}
-        onClose={() => setResumeModalQueue(null)}
+        onScanAgain={() => void handleRescanAndSync(resumeModalRequest)}
+        onClose={() => setResumeModalRequest(null)}
       />
     </div>
   );

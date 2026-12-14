@@ -4,6 +4,7 @@ import {
   CloudAccount,
   DEFAULT_APP_SETTINGS,
   DEFAULT_FOLDER_FILTERS,
+  FolderIndexSnapshot,
   FolderPair,
   ManifestEntry,
   SavedSyncQueue,
@@ -44,6 +45,11 @@ interface EncryptedLogRecord {
   envelope: EncryptedEnvelope;
 }
 
+interface EncryptedFolderIndexRecord {
+  pairId: string;
+  envelope: EncryptedEnvelope;
+}
+
 interface RpDriveSyncSchema extends DBSchema {
   kv: {
     key: string;
@@ -79,10 +85,14 @@ interface RpDriveSyncSchema extends DBSchema {
     value: EncryptedLogRecord | SyncLogEntry;
     indexes: { 'by-timestamp': string };
   };
+  folderIndexes: {
+    key: string;
+    value: EncryptedFolderIndexRecord | FolderIndexSnapshot;
+  };
 }
 
 const DB_NAME = 'rp-drive-sync-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const MASTER_KEY_ID = 'device-aes-256-gcm-v1';
 
 const LEGACY_SAMPLE_IDS = {
@@ -125,8 +135,11 @@ function getDb(): Promise<IDBPDatabase<RpDriveSyncSchema>> {
           const store = db.createObjectStore('logs', { keyPath: 'id' });
           store.createIndex('by-timestamp', 'timestamp');
         }
+        if (!db.objectStoreNames.contains('folderIndexes')) {
+          db.createObjectStore('folderIndexes', { keyPath: 'pairId' });
+        }
 
-        // Upgrade from v1 -> v2 will purge any legacy sample records during hydration.
+        // Upgrade from v1 -> v2 -> v3 preserves user data while adding new stores.
         void oldVersion;
       },
     });
@@ -196,6 +209,7 @@ export interface HydratedStore {
   logs: SyncLogEntry[];
   manifest: ManifestEntry[];
   savedQueue: SavedSyncQueue | null;
+  folderIndexes: Record<string, FolderIndexSnapshot>;
 }
 
 export async function hydrateDatabase(): Promise<HydratedStore> {
@@ -211,6 +225,7 @@ export async function hydrateDatabase(): Promise<HydratedStore> {
     rawCheckpoints,
     rawLogs,
     rawManifest,
+    rawFolderIndexes,
     purgedV2,
   ] = await Promise.all([
     db.get('kv', 'settings'),
@@ -221,6 +236,7 @@ export async function hydrateDatabase(): Promise<HydratedStore> {
     db.getAll('checkpoints'),
     db.getAll('logs'),
     db.getAll('manifest'),
+    db.getAll('folderIndexes'),
     db.get('kv', 'clean-v2-purged'),
   ]);
 
@@ -247,6 +263,18 @@ export async function hydrateDatabase(): Promise<HydratedStore> {
   const manifest = (
     await Promise.all(rawManifest.map((r) => unpackRecord<ManifestEntry>(r, key)))
   ).filter((x): x is ManifestEntry => Boolean(x));
+
+  const folderIndexList = (
+    await Promise.all(
+      rawFolderIndexes.map((r) => unpackRecord<FolderIndexSnapshot>(r, key))
+    )
+  ).filter((x): x is FolderIndexSnapshot => Boolean(x));
+  const folderIndexes: Record<string, FolderIndexSnapshot> = {};
+  for (const idx of folderIndexList) {
+    if (idx.pairId) {
+      folderIndexes[idx.pairId] = idx;
+    }
+  }
 
   let status = unpackedStatus || createCleanInitialStatus();
 
@@ -340,6 +368,7 @@ export async function hydrateDatabase(): Promise<HydratedStore> {
     logs,
     manifest,
     savedQueue: unpackedSavedQueue && unpackedSavedQueue.pairs?.length ? unpackedSavedQueue : null,
+    folderIndexes,
   };
 }
 
@@ -388,10 +417,32 @@ export async function saveFolderPair(pair: FolderPair): Promise<void> {
   await db.put('pairs', { id: pair.id, envelope });
 }
 
+export async function saveFolderIndex(index: FolderIndexSnapshot): Promise<void> {
+  const db = await getDb();
+  const key = await getDeviceMasterKey();
+  const envelope = await encryptJsonWithKey(key, index);
+  await db.put('folderIndexes', { pairId: index.pairId, envelope });
+}
+
+export async function getFolderIndex(
+  pairId: string
+): Promise<FolderIndexSnapshot | null> {
+  const db = await getDb();
+  const key = await getDeviceMasterKey();
+  const raw = await db.get('folderIndexes', pairId);
+  return unpackRecord<FolderIndexSnapshot>(raw, key);
+}
+
+export async function deleteFolderIndex(pairId: string): Promise<void> {
+  const db = await getDb();
+  await db.delete('folderIndexes', pairId);
+}
+
 export async function deleteFolderPair(pairId: string): Promise<void> {
   const db = await getDb();
   await db.delete('pairs', pairId);
   await db.delete('dirHandles', pairId);
+  await db.delete('folderIndexes', pairId);
   const manifestEntries = await db.getAllFromIndex('manifest', 'by-pair', pairId);
   const tx = db.transaction('manifest', 'readwrite');
   for (const m of manifestEntries) {
@@ -488,6 +539,7 @@ export async function wipeAllLocalData(): Promise<void> {
     'manifest',
     'checkpoints',
     'logs',
+    'folderIndexes',
   ] as const;
   const tx = db.transaction(stores, 'readwrite');
   for (const s of stores) {

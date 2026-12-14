@@ -18,6 +18,7 @@ import {
 import {
   AppSettings,
   CloudAccount,
+  FolderIndexSnapshot,
   FolderPair,
   SYNC_MODE_LABELS,
   SyncMode,
@@ -27,6 +28,7 @@ import { getMobileFolderFiles, isFileSystemAccessSupported } from '../services/l
 interface SyncedFoldersViewProps {
   pairs: FolderPair[];
   accounts: CloudAccount[];
+  folderIndexes: Record<string, FolderIndexSnapshot>;
   settings: AppSettings;
   isSyncing: boolean;
   onToggleMasterAutosync: (enabled: boolean) => void;
@@ -53,6 +55,7 @@ function SyncModeIcon({ mode }: { mode: SyncMode }) {
 export const SyncedFoldersView: React.FC<SyncedFoldersViewProps> = ({
   pairs,
   accounts,
+  folderIndexes,
   settings,
   isSyncing,
   onToggleMasterAutosync,
@@ -163,6 +166,7 @@ export const SyncedFoldersView: React.FC<SyncedFoldersViewProps> = ({
             const menuOpen = openMenuPairId === pair.id;
             const mobileSel = getMobileFolderFiles(pair.id);
             const isLinkedLocally = Boolean(pair.localHandleKey || mobileSel);
+            const cachedIndex = folderIndexes[pair.id];
 
             return (
               <article
@@ -181,9 +185,11 @@ export const SyncedFoldersView: React.FC<SyncedFoldersViewProps> = ({
                     </h3>
                     <p className="mt-0.5 text-xs text-[#546457] dark:text-[#9AA99D] truncate">
                       {account ? account.email : 'Account not linked'} ·{' '}
-                      {pair.filters.skipAlreadySyncedByOtherApps
-                        ? 'Cross-app dedupe on'
-                        : 'Standard sync'}
+                      {cachedIndex?.localScanComplete
+                        ? `Index saved (${cachedIndex.localFiles.length.toLocaleString()} files)`
+                        : pair.filters.skipAlreadySyncedByOtherApps
+                          ? 'Cross-app dedupe on'
+                          : 'Standard sync'}
                     </p>
                   </div>
 

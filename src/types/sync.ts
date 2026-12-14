@@ -288,6 +288,20 @@ export interface SavedSyncQueue {
   pairs: SavedPairQueue[];
 }
 
+export interface FolderIndexSnapshot {
+  pairId: string;
+  pairName: string;
+  remoteFolderId: string;
+  localFiles: LocalFileSnapshot[];
+  localScanComplete: boolean;
+  localScannedAt: string;
+  remoteFiles?: RemoteFileSnapshot[];
+  remoteFolderIdEntries?: Array<[string, string]>;
+  remoteScanComplete: boolean;
+  remoteScannedAt?: string;
+  updatedAt: string;
+}
+
 export const SYNC_MODE_LABELS: Record<SyncMode, string> = {
   two_way: 'Two-way',
   upload_only: 'Upload only',

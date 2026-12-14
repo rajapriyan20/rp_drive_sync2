@@ -1,4 +1,5 @@
 import { alignChunkSizeBytes, formatBytes } from '../engine/chunking';
+import { applyTransferMutationToIndex } from '../engine/folderIndex';
 import { computeBlobMD5 } from '../engine/md5';
 import { runParallelPool } from '../engine/parallelPool';
 import { buildConflictCopyPath, reconcileFolderPair } from '../engine/reconciler';
@@ -7,6 +8,7 @@ import {
   ActiveFileTransfer,
   AppSettings,
   CloudAccount,
+  FolderIndexSnapshot,
   FolderPair,
   LiveSyncProgress,
   ManifestEntry,
@@ -25,7 +27,9 @@ import {
   deleteCheckpoint,
   deleteManifestKey,
   getDirectoryHandle,
+  getFolderIndex,
   saveCheckpoint,
+  saveFolderIndex,
   saveManifestEntries,
   saveSyncQueue,
 } from './db';
@@ -57,6 +61,7 @@ export interface PairExecutionContext {
   mobileFiles?: Map<string, File>;
   folderIdMap: Map<string, string>;
   plan: PendingMutationPlan;
+  folderIndex?: FolderIndexSnapshot;
   scannedLocalCount?: number;
   scannedRemoteCount?: number;
 }
@@ -73,6 +78,7 @@ export interface SyncRunCallbacks {
   onLiveProgress?: (patch: LiveProgressPatch) => void;
   onSummaryUpdate?: (summary: RecentChangesSummary) => void;
   onSavedQueueChange?: (queue: SavedSyncQueue | null) => void;
+  onFolderIndexUpdate?: (index: FolderIndexSnapshot) => void;
 }
 
 function makeId(prefix: string): string {
@@ -81,7 +87,8 @@ function makeId(prefix: string): string {
 
 /**
  * Phase 1: Scan real on-device folders & live Google Drive folders for all target pairs
- * and compute a 3-way reconciliation plan. Strictly on-device; zero sample or mock data.
+ * and compute a 3-way reconciliation plan. Persists an encrypted on-device folder index
+ * immediately after each scan phase so app reloads never need to re-scan from scratch.
  */
 export async function buildSyncPlans(opts: {
   pairs: FolderPair[];
@@ -92,6 +99,8 @@ export async function buildSyncPlans(opts: {
   allowPermissionPrompt?: boolean;
   onProgress?: (message: string) => void;
   onLiveProgress?: (patch: LiveProgressPatch) => void;
+  onFolderIndexUpdate?: (index: FolderIndexSnapshot) => void;
+  onSavedQueueChange?: (queue: SavedSyncQueue | null) => void;
 }): Promise<{ contexts: PairExecutionContext[]; errors: SyncLogEntry[] }> {
   const {
     pairs,
@@ -102,6 +111,8 @@ export async function buildSyncPlans(opts: {
     allowPermissionPrompt = true,
     onProgress,
     onLiveProgress,
+    onFolderIndexUpdate,
+    onSavedQueueChange,
   } = opts;
   const contexts: PairExecutionContext[] = [];
   const errors: SyncLogEntry[] = [];
@@ -244,6 +255,20 @@ export async function buildSyncPlans(opts: {
       }
 
       const localTotalBytes = localScan.snapshots.reduce((acc, f) => acc + f.size, 0);
+      const localScannedAt = new Date().toISOString();
+      let pairIndex: FolderIndexSnapshot = {
+        pairId: pair.id,
+        pairName: pair.name,
+        remoteFolderId: pair.remoteFolderId || 'root',
+        localFiles: localScan.snapshots,
+        localScanComplete: true,
+        localScannedAt,
+        remoteScanComplete: false,
+        updatedAt: localScannedAt,
+      };
+      await saveFolderIndex(pairIndex);
+      onFolderIndexUpdate?.(pairIndex);
+
       onLiveProgress?.({
         phase: 'scanning_remote',
         headline: `Scanning Google Drive "${pair.remotePath}"`,
@@ -253,7 +278,7 @@ export async function buildSyncPlans(opts: {
         remoteFilesScanned: 0,
         remoteFoldersScanned: 0,
         currentItem: pair.remotePath || '/',
-        logEvent: `Indexed ${localScan.snapshots.length.toLocaleString()} local files (${formatBytes(localTotalBytes)})`,
+        logEvent: `Saved device index (${localScan.snapshots.length.toLocaleString()} files, ${formatBytes(localTotalBytes)})`,
       });
       onProgress?.(`Scanning Google Drive "${pair.remotePath}"...`);
 
@@ -297,9 +322,21 @@ export async function buildSyncPlans(opts: {
         })
         .filter((f): f is NonNullable<typeof f> => Boolean(f));
 
+      const remoteScannedAt = new Date().toISOString();
+      pairIndex = {
+        ...pairIndex,
+        remoteFiles: safeRemoteFiles,
+        remoteFolderIdEntries: Array.from(remoteScan.folderIdMap.entries()),
+        remoteScanComplete: true,
+        remoteScannedAt,
+        updatedAt: remoteScannedAt,
+      };
+      await saveFolderIndex(pairIndex);
+      onFolderIndexUpdate?.(pairIndex);
+
       onLiveProgress?.({
         remoteFilesScanned: safeRemoteFiles.length,
-        logEvent: `Listed ${safeRemoteFiles.length.toLocaleString()} Google Drive files across ${remoteScan.folderIdMap.size.toLocaleString()} folder(s)`,
+        logEvent: `Saved Drive index (${safeRemoteFiles.length.toLocaleString()} files across ${remoteScan.folderIdMap.size.toLocaleString()} folder(s))`,
       });
 
       // Compute streaming MD5 on-device ONLY for files matching existing Drive path & size
@@ -379,6 +416,7 @@ export async function buildSyncPlans(opts: {
         mobileFiles: localScan.mobileFiles,
         folderIdMap: remoteScan.folderIdMap,
         plan,
+        folderIndex: pairIndex,
         scannedLocalCount: localScan.snapshots.length,
         scannedRemoteCount: safeRemoteFiles.length,
       });
@@ -399,6 +437,300 @@ export async function buildSyncPlans(opts: {
         severity: 'error',
       });
     }
+  }
+
+  // Persist remaining actions immediately so a reload during confirmation or transfer startup never loses the scan
+  const nonEmptySavedPairs: SavedPairQueue[] = contexts
+    .filter((c) => c.plan.actions.length > 0)
+    .map((c) => ({
+      pairId: c.pair.id,
+      pairName: c.pair.name,
+      remoteFolderId: c.pair.remoteFolderId || 'root',
+      folderIdEntries: Array.from(c.folderIdMap.entries()),
+      remainingActions: c.plan.actions,
+      scannedLocalCount: c.scannedLocalCount ?? c.plan.actions.length,
+      scannedRemoteCount: c.scannedRemoteCount ?? 0,
+    }));
+  if (nonEmptySavedPairs.length > 0) {
+    const nowIso = new Date().toISOString();
+    const initialQueue: SavedSyncQueue = {
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      pairs: nonEmptySavedPairs,
+    };
+    await saveSyncQueue(initialQueue);
+    onSavedQueueChange?.(initialQueue);
+  }
+
+  return { contexts, errors };
+}
+
+/**
+ * Rebuilds reconciliation plans directly from the encrypted on-device folder index
+ * stored in IndexedDB — completely skipping the slow device directory scan!
+ * If the remote Google Drive index wasn't finished yet (e.g. reloaded mid-Drive-scan),
+ * it finishes only the Drive scan and saves it.
+ */
+export async function buildSyncPlansFromIndex(opts: {
+  pairs: FolderPair[];
+  indexesByPair: Record<string, FolderIndexSnapshot>;
+  accounts: CloudAccount[];
+  manifest: ManifestEntry[];
+  settings: AppSettings;
+  signal?: AbortSignal;
+  allowPermissionPrompt?: boolean;
+  onProgress?: (message: string) => void;
+  onLiveProgress?: (patch: LiveProgressPatch) => void;
+  onFolderIndexUpdate?: (index: FolderIndexSnapshot) => void;
+  onSavedQueueChange?: (queue: SavedSyncQueue | null) => void;
+}): Promise<{ contexts: PairExecutionContext[]; errors: SyncLogEntry[] }> {
+  const {
+    pairs,
+    indexesByPair,
+    accounts,
+    manifest,
+    settings,
+    signal,
+    allowPermissionPrompt = true,
+    onProgress,
+    onLiveProgress,
+    onFolderIndexUpdate,
+    onSavedQueueChange,
+  } = opts;
+
+  const contexts: PairExecutionContext[] = [];
+  const errors: SyncLogEntry[] = [];
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
+
+  for (let pairIdx = 0; pairIdx < pairs.length; pairIdx++) {
+    const pair = pairs[pairIdx];
+    if (signal?.aborted) throw new DOMException('Sync paused', 'AbortError');
+    const cachedIndex = indexesByPair[pair.id];
+    if (!cachedIndex || !cachedIndex.localScanComplete) continue;
+
+    const account = accountMap.get(pair.accountId);
+    if (!account) {
+      errors.push({
+        id: makeId('err'),
+        sessionId: 'index-plan',
+        pairId: pair.id,
+        pairName: pair.name,
+        kind: 'error',
+        title: 'Account required',
+        subtitle: 'Sign in with Google Drive before syncing this folder pair.',
+        filePath: pair.remotePath,
+        timestamp: new Date().toISOString(),
+        severity: 'error',
+      });
+      continue;
+    }
+
+    const accessToken = getAccessToken(account.email);
+    if (!accessToken) {
+      errors.push({
+        id: makeId('err'),
+        sessionId: 'index-plan',
+        pairId: pair.id,
+        pairName: pair.name,
+        kind: 'error',
+        title: 'Session expired',
+        subtitle: `Reconnect Google Drive (${account.email}) to continue syncing.`,
+        filePath: pair.remotePath,
+        timestamp: new Date().toISOString(),
+        severity: 'error',
+      });
+      continue;
+    }
+
+    const dirHandle = pair.localHandleKey
+      ? await getDirectoryHandle(pair.localHandleKey)
+      : undefined;
+    const mobileSelection = getMobileFolderFiles(pair.id);
+
+    if (!dirHandle && !mobileSelection) {
+      errors.push({
+        id: makeId('err'),
+        sessionId: 'index-plan',
+        pairId: pair.id,
+        pairName: pair.name,
+        kind: 'error',
+        title: 'Local folder needs re-selection',
+        subtitle:
+          'Your browser cleared the temporary phone file selection after reload. Re-select the folder in Synced folders — finished files are already remembered and will be skipped.',
+        filePath: pair.localPath,
+        timestamp: new Date().toISOString(),
+        severity: 'warning',
+      });
+      continue;
+    }
+
+    if (dirHandle) {
+      const permStatus = await ensureDirectoryPermission(
+        dirHandle,
+        pair.syncMode === 'upload_only' ? 'read' : 'readwrite',
+        { allowPrompt: allowPermissionPrompt }
+      );
+      if (permStatus === 'needs_user_activation') {
+        errors.push({
+          id: makeId('err'),
+          sessionId: 'index-plan',
+          pairId: pair.id,
+          pairName: pair.name,
+          kind: 'error',
+          title: 'Folder permission needed',
+          subtitle: `Browser security requires a quick tap to re-authorize local folder "${pair.localPath}" after an app update. Tap Resume sync to continue.`,
+          filePath: pair.localPath,
+          timestamp: new Date().toISOString(),
+          severity: 'warning',
+        });
+        continue;
+      }
+      if (permStatus === 'denied') {
+        errors.push({
+          id: makeId('err'),
+          sessionId: 'index-plan',
+          pairId: pair.id,
+          pairName: pair.name,
+          kind: 'error',
+          title: 'Permission denied',
+          subtitle: `Permission denied for local folder "${pair.localPath}".`,
+          filePath: pair.localPath,
+          timestamp: new Date().toISOString(),
+          severity: 'error',
+        });
+        continue;
+      }
+    }
+
+    let mobileFiles: Map<string, File> | undefined;
+    if (!dirHandle && mobileSelection) {
+      mobileFiles = scanMobileSelectedFiles(mobileSelection.files).mobileFiles;
+    }
+
+    const localTotalBytes = cachedIndex.localFiles.reduce((acc, f) => acc + f.size, 0);
+    let workingIndex = cachedIndex;
+    let safeRemoteFiles = cachedIndex.remoteFiles ?? [];
+    let folderIdMap = new Map<string, string>(cachedIndex.remoteFolderIdEntries ?? []);
+
+    if (!cachedIndex.remoteScanComplete || !cachedIndex.remoteFiles) {
+      onLiveProgress?.({
+        phase: 'scanning_remote',
+        pairName: pair.name,
+        pairIndex: pairIdx + 1,
+        totalPairs: pairs.length,
+        headline: `Using saved device index · scanning Drive "${pair.remotePath}"`,
+        localFilesScanned: cachedIndex.localFiles.length,
+        localFilesExpected: cachedIndex.localFiles.length,
+        localBytesScanned: localTotalBytes,
+        remoteFilesScanned: 0,
+        remoteFoldersScanned: 0,
+        currentItem: pair.remotePath || '/',
+        logEvent: `Loaded device index (${cachedIndex.localFiles.length.toLocaleString()} files) — skipped device scan`,
+      });
+      onProgress?.(`Using saved device index · scanning Google Drive "${pair.remotePath}"...`);
+
+      const remoteScan = await listDriveFilesRecursive(
+        accessToken,
+        pair.remoteFolderId || 'root',
+        signal,
+        (info) => {
+          onProgress?.(
+            `Scanning Google Drive (${info.filesFound.toLocaleString()} files in ${info.foldersScanned} folders)...`
+          );
+          onLiveProgress?.({
+            phase: 'scanning_remote',
+            headline: `Using saved device index · scanning Drive "${pair.remotePath}"`,
+            remoteFilesScanned: info.filesFound,
+            remoteFoldersScanned: info.foldersScanned,
+            currentItem:
+              info.currentFolder === '/'
+                ? pair.remotePath || '/'
+                : `${pair.remotePath.replace(/\/+$/, '')}/${info.currentFolder}`,
+          });
+        }
+      );
+
+      safeRemoteFiles = remoteScan.files
+        .map((rf) => {
+          try {
+            return { ...rf, relativePath: sanitizeRelativePath(rf.relativePath) };
+          } catch {
+            return null;
+          }
+        })
+        .filter((f): f is NonNullable<typeof f> => Boolean(f));
+      folderIdMap = remoteScan.folderIdMap;
+
+      const remoteScannedAt = new Date().toISOString();
+      workingIndex = {
+        ...cachedIndex,
+        remoteFiles: safeRemoteFiles,
+        remoteFolderIdEntries: Array.from(folderIdMap.entries()),
+        remoteScanComplete: true,
+        remoteScannedAt,
+        updatedAt: remoteScannedAt,
+      };
+      await saveFolderIndex(workingIndex);
+      onFolderIndexUpdate?.(workingIndex);
+    } else {
+      onLiveProgress?.({
+        phase: 'comparing',
+        pairName: pair.name,
+        pairIndex: pairIdx + 1,
+        totalPairs: pairs.length,
+        headline: `Comparing saved index for "${pair.name}"`,
+        localFilesScanned: cachedIndex.localFiles.length,
+        localFilesExpected: cachedIndex.localFiles.length,
+        localBytesScanned: localTotalBytes,
+        remoteFilesScanned: safeRemoteFiles.length,
+        remoteFoldersScanned: folderIdMap.size,
+        currentItem: `Loaded ${cachedIndex.localFiles.length.toLocaleString()} indexed device files (skipped scan)`,
+        logEvent: `Loaded saved on-device index (${cachedIndex.localFiles.length.toLocaleString()} device · ${safeRemoteFiles.length.toLocaleString()} Drive files)`,
+      });
+    }
+
+    const plan = reconcileFolderPair({
+      pair,
+      localFiles: workingIndex.localFiles,
+      remoteFiles: safeRemoteFiles,
+      manifestEntries: manifest,
+      conflictPolicy: settings.conflictPolicy,
+    });
+
+    contexts.push({
+      pair,
+      accessToken,
+      dirHandle,
+      fileHandles: new Map(),
+      mobileFiles,
+      folderIdMap,
+      plan,
+      folderIndex: workingIndex,
+      scannedLocalCount: workingIndex.localFiles.length,
+      scannedRemoteCount: safeRemoteFiles.length,
+    });
+  }
+
+  const nonEmptySavedPairs: SavedPairQueue[] = contexts
+    .filter((c) => c.plan.actions.length > 0)
+    .map((c) => ({
+      pairId: c.pair.id,
+      pairName: c.pair.name,
+      remoteFolderId: c.pair.remoteFolderId || 'root',
+      folderIdEntries: Array.from(c.folderIdMap.entries()),
+      remainingActions: c.plan.actions,
+      scannedLocalCount: c.scannedLocalCount ?? c.plan.actions.length,
+      scannedRemoteCount: c.scannedRemoteCount ?? 0,
+    }));
+  if (nonEmptySavedPairs.length > 0) {
+    const nowIso = new Date().toISOString();
+    const initialQueue: SavedSyncQueue = {
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      pairs: nonEmptySavedPairs,
+    };
+    await saveSyncQueue(initialQueue);
+    onSavedQueueChange?.(initialQueue);
   }
 
   return { contexts, errors };
@@ -620,10 +952,38 @@ export async function executeSyncPlans(opts: {
   // update, browser refresh, or pause can resume immediately WITHOUT rescanning!
   const queueCreatedAt = new Date().toISOString();
   const remainingByPair = new Map<string, Set<ReconcileAction>>();
+  const folderIndexByPair = new Map<string, FolderIndexSnapshot>();
+  const dirtyIndexPairs = new Set<string>();
   for (const ctx of contexts) {
     remainingByPair.set(ctx.pair.id, new Set(ctx.plan.actions));
+    const idx = ctx.folderIndex ?? (await getFolderIndex(ctx.pair.id));
+    if (idx) {
+      folderIndexByPair.set(ctx.pair.id, idx);
+    }
   }
   let completedSinceQueueFlush = 0;
+
+  const updatePairIndex = (
+    pairId: string,
+    mutation: Parameters<typeof applyTransferMutationToIndex>[1]
+  ) => {
+    const current = folderIndexByPair.get(pairId);
+    if (!current) return;
+    folderIndexByPair.set(pairId, applyTransferMutationToIndex(current, mutation));
+    dirtyIndexPairs.add(pairId);
+  };
+
+  const flushDirtyFolderIndexes = async (): Promise<void> => {
+    if (dirtyIndexPairs.size === 0) return;
+    const ids = Array.from(dirtyIndexPairs);
+    dirtyIndexPairs.clear();
+    for (const pairId of ids) {
+      const idx = folderIndexByPair.get(pairId);
+      if (!idx) continue;
+      await saveFolderIndex(idx);
+      callbacks.onFolderIndexUpdate?.(idx);
+    }
+  };
 
   const buildCurrentSavedQueue = (): SavedSyncQueue | null => {
     const savedPairs: SavedPairQueue[] = [];
@@ -657,13 +1017,14 @@ export async function executeSyncPlans(opts: {
       await saveSyncQueue(snapshot);
       callbacks.onSavedQueueChange?.(snapshot);
     }
+    await flushDirtyFolderIndexes();
     completedSinceQueueFlush = 0;
   };
 
   const markActionDone = (pairId: string, action: ReconcileAction): void => {
     remainingByPair.get(pairId)?.delete(action);
     completedSinceQueueFlush++;
-    if (completedSinceQueueFlush >= 10) {
+    if (completedSinceQueueFlush >= 25) {
       completedSinceQueueFlush = 0;
       void flushSavedQueue();
     }
@@ -1025,6 +1386,19 @@ export async function executeSyncPlans(opts: {
                 },
               ]);
 
+              updatePairIndex(pair.id, {
+                kind: 'upsert_remote',
+                file: {
+                  id: uploaded.id,
+                  relativePath: targetRelativePath,
+                  name: targetFileName,
+                  size: uploaded.size,
+                  modifiedTime: uploaded.modifiedTime,
+                  md5Checksum: uploaded.md5Checksum,
+                  mimeType: fileBlob.type || 'application/octet-stream',
+                },
+              });
+
               summary.uploaded++;
               actionsCompleted++;
               markActionDone(pair.id, action);
@@ -1304,6 +1678,17 @@ export async function executeSyncPlans(opts: {
             },
           ]);
 
+          updatePairIndex(pair.id, {
+            kind: 'upsert_local',
+            file: {
+              relativePath: action.relativePath,
+              name: remoteFile.name,
+              size: remoteFile.size,
+              lastModified: Date.now(),
+              md5Checksum: remoteFile.md5Checksum,
+            },
+          });
+
           summary.downloaded++;
           actionsCompleted++;
           markActionDone(pair.id, action);
@@ -1377,6 +1762,7 @@ export async function executeSyncPlans(opts: {
       if (action.type === 'delete_remote' && action.remoteFile) {
         await deleteDriveFile(accessToken, action.remoteFile.id, pair.filters.deleteToTrash);
         await deleteManifestKey(`${pair.id}::${action.relativePath}`);
+        updatePairIndex(pair.id, { kind: 'delete_remote', relativePath: action.relativePath });
         summary.deletedRemote++;
         actionsCompleted++;
         markActionDone(pair.id, action);
@@ -1404,6 +1790,7 @@ export async function executeSyncPlans(opts: {
       if (action.type === 'delete_local' && action.localFile && dirHandle) {
         await deleteLocalFile(dirHandle, action.relativePath);
         await deleteManifestKey(`${pair.id}::${action.relativePath}`);
+        updatePairIndex(pair.id, { kind: 'delete_local', relativePath: action.relativePath });
         summary.deletedLocal++;
         actionsCompleted++;
         markActionDone(pair.id, action);
